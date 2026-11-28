@@ -180,6 +180,14 @@ class GpuContext {
          * @param length requested element count; the cached allocation grows as needed
          */
         cl_mem getOrCreateOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID, size_t length);
+        
+        /**
+         * Resets the values in an OpenCL buffer back to zeroes.
+         * @param globalReferenceID global reference ID
+         * @param localReferenceID local reference ID
+         */
+        void resetOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID);
+
 
         /**
          * exclusive only for layer norm's operation for gradient accumulation for gamma gradients
@@ -242,7 +250,7 @@ class GpuContext {
         BufferCache dGammaByModel_;
         BufferCache dBetaByModel_;
         BufferCache inputsByModel_;
-        BufferCache somethingToWriteOn_;
+        BufferCache OpenCLBuffer_;
 
         // Shared allocator for kernel-written buffers, growing existing cache entries as needed.
         cl_mem getOrCreateCacheBuffer(BufferCache& store, const std::string& modelID, const std::string& layerID, size_t length);

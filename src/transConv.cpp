@@ -471,13 +471,11 @@ Napi::Value fusedFinalDeltaProjector_ForTransConv_GPU(const Napi::CallbackInfo& 
     cl_mem layerInputBuffer = gpu.getInput(modelID, layerID);
     cl_mem layerOutputBuffer = gpu.getActivationOutput(modelID, layerID);
     cl_mem finalDeltaBuffer = gpu.getOrCreate_Delta(modelID, layerID, static_cast<size_t>(size));
-    cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_trans_conv_weight_grads", static_cast<size_t>(weightGradsSize));
-    cl_mem biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_trans_conv_bias_grads", static_cast<size_t>(biasGradsSize));
+    cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_weight_grads", static_cast<size_t>(weightGradsSize));
+    cl_mem biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_bias_grads", static_cast<size_t>(biasGradsSize));
     cl_mem incoming_deltaBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_trans_conv_incoming_delta", static_cast<size_t>(size));
     cl_mem dAct = gpu.getOrCreate_DAct(modelID, layerID, static_cast<size_t>(size));
     clEnqueueWriteBuffer(queue, incoming_deltaBuffer, CL_FALSE, 0, sizeof(float) * size, incomingDelta.Data(), 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightGradsSize, weightGrads_array.Data(), 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(queue, biasGrads, CL_FALSE, 0, sizeof(float) * biasGradsSize, biasGrads_array.Data(), 0, nullptr, nullptr);
     
     size_t scalarSize = static_cast<size_t>(size);
     size_t gradient_accumulation_size[3] = {

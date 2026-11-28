@@ -111,8 +111,7 @@ Napi::Value ReturnEmbeddings_GPU(const Napi::CallbackInfo& info) {
     cl_mem tokenBuffer = gpu.getInput(modelID, layerID);
     cl_mem delta_input = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_embeddings_incoming_delta", static_cast<size_t>(deltaSize));
     clEnqueueWriteBuffer(queue, delta_input, CL_FALSE, 0, sizeof(float) * deltaSize, delta.Data(), 0, nullptr, nullptr);
-    cl_mem gradients = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_embeddings_gradients", static_cast<size_t>(weightGradSize));
-    clEnqueueWriteBuffer(queue, gradients, CL_FALSE, 0, sizeof(float) * weightGradSize, weightGrads.Data(), 0, nullptr, nullptr);
+    cl_mem gradients = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_weight_grads", static_cast<size_t>(weightGradSize));
 
     clSetKernelArg(kernel, 0, sizeof(cl_mem), &tokenBuffer);
     clSetKernelArg(kernel, 1, sizeof(cl_mem), &delta_input);

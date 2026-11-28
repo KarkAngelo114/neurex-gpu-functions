@@ -347,7 +347,7 @@ void GpuContext::clearAllParams() {
     releaseCache(dBetaByModel_);
     releaseCache(dGammaByModel_);
     releaseCache(inputsByModel_); 
-    releaseCache(somethingToWriteOn_);
+    releaseCache(OpenCLBuffer_);
     weightsByModel_.clear();
     biasesByModel_.clear();
     zByModel_.clear();
@@ -357,7 +357,7 @@ void GpuContext::clearAllParams() {
     deltasByModel_.clear();
     dBetaByModel_.clear();
     dGammaByModel_.clear();
-    somethingToWriteOn_.clear();
+    OpenCLBuffer_.clear();
 }
 
 cl_kernel GpuContext::kernel(const std::string& name) const {
@@ -444,7 +444,20 @@ cl_mem GpuContext::getOrCreate_Input(const std::string& modelID, const std::stri
 }
 
 cl_mem GpuContext::getOrCreateOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID, size_t length) {
-    return getOrCreateCacheBuffer(somethingToWriteOn_, globalReferenceID, localReferenceID, length);
+    return getOrCreateCacheBuffer(OpenCLBuffer_, globalReferenceID, localReferenceID, length);
+}
+
+void GpuContext::resetOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID) {
+    cl_mem buffer = lookupCachedBuffer(
+        OpenCLBuffer_,
+        "OpenCLBuffer_",
+        globalReferenceID,
+        localReferenceID
+    );
+
+    size_t bytes = 0;
+    const float zero = 0.0f;
+    clEnqueueFillBuffer(queue_, buffer, &zero, sizeof(zero), 0, bytes, 0, nullptr, nullptr);
 }
 
 // Releases this model's cached activation and reusable OpenCL buffers on teardown.
@@ -454,7 +467,7 @@ void GpuContext::clearActivationCaches(const std::string& modelID) {
     releaseAndClearModelEntry(dActByModel_, modelID);
     releaseAndClearModelEntry(deltasByModel_, modelID);
     releaseAndClearModelEntry(inputsByModel_, modelID);
-    releaseAndClearModelEntry(somethingToWriteOn_, modelID);
+    releaseAndClearModelEntry(OpenCLBuffer_, modelID);
 }
 
 void GpuContext::clear_dBeta_And_dGamma_By_Model(const std::string& modelID) {

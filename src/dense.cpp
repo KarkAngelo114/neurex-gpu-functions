@@ -64,8 +64,6 @@ Napi::Value DenseForward_GPU(const Napi::CallbackInfo& info) {
     // run matmul
     clEnqueueNDRangeKernel(queue, matmulKernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr);
 
-    clEnqueueReadBuffer(queue, z_values, CL_TRUE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
-
     if (activationType != "softmax") {
         clSetKernelArg(activationKernel, 0, sizeof(cl_mem), &z_values);
         clSetKernelArg(activationKernel, 1, sizeof(cl_mem), &activated_output);
@@ -73,8 +71,13 @@ Napi::Value DenseForward_GPU(const Napi::CallbackInfo& info) {
 
         // run activation function
         clEnqueueNDRangeKernel(queue, activationKernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr);
+
+        // get the z_values vector asynchronously
+        clEnqueueReadBuffer(queue, z_values, CL_FALSE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
     }
     else {
+        // softmax needs the z_values to compute the reduction math in the host C++
+        clEnqueueReadBuffer(queue, z_values, CL_TRUE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
         float* data = z_values_vector.Data();
 
         float max_val = data[0];
@@ -269,10 +272,8 @@ Napi::Value fusedFinalDeltaProjector_ForDense_GPU(const Napi::CallbackInfo& info
 
     size_t weightGradsSize = weightGrads_array.ElementLength();
     size_t biasGradsSize = biasGrads_array.ElementLength();
-    cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_dense_weight_grads", weightGradsSize);
-    cl_mem biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_dense_bias_grads", biasGradsSize);
-    clEnqueueWriteBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightGradsSize, weightGrads_array.Data(), 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(queue, biasGrads, CL_FALSE, 0, sizeof(float) * biasGradsSize, biasGrads_array.Data(), 0, nullptr, nullptr);
+    cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_weight_grads", weightGradsSize);
+    cl_mem biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_bias_grads", biasGradsSize);
 
     size_t scalarSize = static_cast<size_t>(size);
     size_t matrix_size[2] = {

@@ -44,6 +44,7 @@ Napi::Value SGD_GPU(const Napi::CallbackInfo& info) {
         (useBias && !validateArrayLengths(env, biases_array.ElementLength(), {biases_grads.ElementLength(), biases_velocity.ElementLength()}))) {
         return env.Undefined();
     }
+
     std::string modelID = info[10].As<Napi::String>().Utf8Value();
     std::string layerID = info[11].As<Napi::String>().Utf8Value();
 
@@ -58,16 +59,15 @@ Napi::Value SGD_GPU(const Napi::CallbackInfo& info) {
     cl_mem weights = gpu.getWeights(modelID, layerID);
     cl_mem weightVelocity = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_weight_velocity", weightSize);
     cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_weight_grads", weightSize);
-    clEnqueueWriteBuffer(queue, weightVelocity, CL_FALSE, 0, sizeof(float) * weightSize, weight_velocity.Data(), 0, nullptr, nullptr);
+
     cl_mem biases = nullptr;
     cl_mem biasVelocity = nullptr;
     cl_mem biasGrads = nullptr;
+
     if (useBias) {
         biases = gpu.getBiases(modelID, layerID);
         biasVelocity = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_bias_velocity", biasSize);
         biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_bias_grads", biasSize);
-        clEnqueueWriteBuffer(queue, biasVelocity, CL_FALSE, 0, sizeof(float) * biasSize, biases_velocity.Data(), 0, nullptr, nullptr);
-        clEnqueueWriteBuffer(queue, biasGrads, CL_FALSE, 0, sizeof(float) * biasSize, biases_grads.Data(), 0, nullptr, nullptr);
     }
     clEnqueueWriteBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightSize, weight_grads.Data(), 0, nullptr, nullptr);
 
@@ -105,6 +105,10 @@ Napi::Value SGD_GPU(const Napi::CallbackInfo& info) {
     output.Set("weightVelocity", weight_velocity);
     output.Set("biases",biases_array);
     output.Set("biasVelocity",biases_velocity);
+
+    // reset grads back to zeroes
+    gpu.resetOpenCLBuffer(modelID, layerID+"_weight_grads");
+    if (useBias) gpu.resetOpenCLBuffer(modelID, layerID+"_bias_grads");
 
     return output;
 }
@@ -203,9 +207,7 @@ Napi::Value Adam_GPU(const Napi::CallbackInfo& info) {
     cl_mem mWeightStateBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_m_weight_state_buffer", weightSize);
     cl_mem vWeightStateBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_v_weight_state_buffer", weightSize);
     cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_weight_grads", weightSize);
-    clEnqueueWriteBuffer(queue, mWeightStateBuffer, CL_FALSE, 0, sizeof(float) * weightSize, m_weights.Data(), 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(queue, vWeightStateBuffer, CL_FALSE, 0, sizeof(float) * weightSize, v_weights.Data(), 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightSize, weight_grads.Data(), 0, nullptr, nullptr);
+
     cl_mem biases = nullptr;
     cl_mem mBiasStateBuffer = nullptr;
     cl_mem vBiasStateBuffer = nullptr;
@@ -215,9 +217,6 @@ Napi::Value Adam_GPU(const Napi::CallbackInfo& info) {
         mBiasStateBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_m_bias_state_buffer", biasSize);
         vBiasStateBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_v_bias_state_buffer", biasSize);
         biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_bias_grads", biasSize);
-        clEnqueueWriteBuffer(queue, mBiasStateBuffer, CL_FALSE, 0, sizeof(float) * biasSize, m_biases.Data(), 0, nullptr, nullptr);
-        clEnqueueWriteBuffer(queue, vBiasStateBuffer, CL_FALSE, 0, sizeof(float) * biasSize, v_biases.Data(), 0, nullptr, nullptr);
-        clEnqueueWriteBuffer(queue, biasGrads, CL_FALSE, 0, sizeof(float) * biasSize, biases_grads.Data(), 0, nullptr, nullptr);
     }
 
     const int weightSizeInt = static_cast<int>(weightSize);
@@ -266,6 +265,10 @@ Napi::Value Adam_GPU(const Napi::CallbackInfo& info) {
     output.Set("m_biases", m_biases);
     output.Set("v_weights", v_weights);
     output.Set("v_biases", v_biases);
+
+    // reset grads back to zeroes
+    gpu.resetOpenCLBuffer(modelID, layerID+"_weight_grads");
+    if (useBias) gpu.resetOpenCLBuffer(modelID, layerID+"_bias_grads");
 
     return output;
 }
@@ -384,8 +387,7 @@ Napi::Value RMSProp_GPU(const Napi::CallbackInfo& info) {
     cl_mem weights = gpu.getWeights(modelID, layerID);
     cl_mem sqAvgWeightBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_sqAvg_weight_buffer", weightSize);
     cl_mem weightGradsBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_weight_grads", weightSize);
-    clEnqueueWriteBuffer(queue, sqAvgWeightBuffer, CL_FALSE, 0, sizeof(float) * weightSize, sqAvg_weights.Data(), 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(queue, weightGradsBuffer, CL_FALSE, 0, sizeof(float) * weightSize, weightGrads.Data(), 0, nullptr, nullptr);
+
     cl_mem biases = nullptr;
     cl_mem sqAvgBiasBuffer = nullptr;
     cl_mem biasGradsBuffer = nullptr;
@@ -393,8 +395,6 @@ Napi::Value RMSProp_GPU(const Napi::CallbackInfo& info) {
         biases = gpu.getBiases(modelID, layerID);
         sqAvgBiasBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_sqAvg_bias_buffer", biasSize);
         biasGradsBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_bias_grads", biasSize);
-        clEnqueueWriteBuffer(queue, sqAvgBiasBuffer, CL_FALSE, 0, sizeof(float) * biasSize, sqAvg_biases.Data(), 0, nullptr, nullptr);
-        clEnqueueWriteBuffer(queue, biasGradsBuffer, CL_FALSE, 0, sizeof(float) * biasSize, biasGrads.Data(), 0, nullptr, nullptr);
     }
 
     const int weightSizeInt = static_cast<int>(weightSize);
@@ -434,6 +434,10 @@ Napi::Value RMSProp_GPU(const Napi::CallbackInfo& info) {
     output.Set("biases", biases_array);
     output.Set("sqAvg_weights", sqAvg_weights);
     output.Set("sqAvg_biases", sqAvg_biases);
+
+    // reset grads back to zeroes
+    gpu.resetOpenCLBuffer(modelID, layerID+"_weight_grads");
+    if (useBias) gpu.resetOpenCLBuffer(modelID, layerID+"_bias_grads");
     
     return output;
 }

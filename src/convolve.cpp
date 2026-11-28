@@ -88,7 +88,7 @@ Napi::Value Convolve_GPU(const Napi::CallbackInfo& info) {
 
     clEnqueueNDRangeKernel(queue, convolveKernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr);
     
-    clEnqueueReadBuffer(queue, z_values, CL_TRUE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
+    
     
     if (activationType != "softmax") {
         clSetKernelArg(activationKernel, 0, sizeof(cl_mem), &z_values);
@@ -97,9 +97,12 @@ Napi::Value Convolve_GPU(const Napi::CallbackInfo& info) {
 
         // run activation function
         clEnqueueNDRangeKernel(queue, activationKernel, 1, nullptr, &activationSize, nullptr, 0, nullptr, nullptr);
+
+        clEnqueueReadBuffer(queue, z_values, CL_FALSE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
         
     }
     else {
+        clEnqueueReadBuffer(queue, z_values, CL_TRUE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
         float* data = z_values_vector.Data();
 
         float max_val = data[0];
@@ -405,10 +408,8 @@ Napi::Value fusedFinalDeltaProjector_ForConv_GPU(const Napi::CallbackInfo& info)
 
     size_t weightGradsSize = weightGrads_array.ElementLength();
     size_t biasGradsSize = biasGrads_array.ElementLength();
-    cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_conv_weight_grads", weightGradsSize);
-    cl_mem biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_conv_bias_grads", biasGradsSize);
-    clEnqueueWriteBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightGradsSize, weightGrads_array.Data(), 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(queue, biasGrads, CL_FALSE, 0, sizeof(float) * biasGradsSize, biasGrads_array.Data(), 0, nullptr, nullptr);
+    cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_weight_grads", weightGradsSize);
+    cl_mem biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_bias_grads", biasGradsSize);
 
     size_t scalarSize = static_cast<size_t>(size);
     
