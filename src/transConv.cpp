@@ -98,7 +98,7 @@ Napi::Value transConvForward_GPU(const Napi::CallbackInfo& info) {
     size_t activationSize = (size_t)outputSize;
 
     clEnqueueNDRangeKernel(queue, transConvKernel, 3, nullptr, globalSize, nullptr, 0, nullptr, nullptr);
-    clEnqueueReadBuffer(queue, z_values, CL_TRUE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
+    
 
     if (activationType != "softmax") {
         clSetKernelArg(activationKernel, 0, sizeof(cl_mem), &z_values);
@@ -107,9 +107,10 @@ Napi::Value transConvForward_GPU(const Napi::CallbackInfo& info) {
 
         // run activation function
         clEnqueueNDRangeKernel(queue, activationKernel, 1, nullptr, &activationSize, nullptr, 0, nullptr, nullptr);
-        
+        clEnqueueReadBuffer(queue, z_values, CL_FALSE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
     }
     else {
+        clEnqueueReadBuffer(queue, z_values, CL_TRUE, 0, sizeof(float) * outputSize, z_values_vector.Data(), 0, nullptr, nullptr);
         float* data = z_values_vector.Data();
 
         float max_val = data[0];

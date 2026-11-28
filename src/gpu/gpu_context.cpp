@@ -365,7 +365,7 @@ cl_kernel GpuContext::kernel(const std::string& name) const {
     return it == kernels_.end() ? nullptr : it->second;
 }
 
-cl_mem GpuContext::getOrCreateCacheBuffer(BufferCache& store, const std::string& modelID, const std::string& layerID, size_t length) {
+cl_mem GpuContext::getOrCreateCacheBuffer(BufferCache& store, const std::string& modelID, const std::string& layerID, size_t length, bool fillOnCreate) {
     if (layerID.empty()) {
         throw std::invalid_argument("GpuContext: layerID must not be empty.");
     }
@@ -391,6 +391,24 @@ cl_mem GpuContext::getOrCreateCacheBuffer(BufferCache& store, const std::string&
     if (err != CL_SUCCESS || buffer == nullptr) {
         if (buffer) clReleaseMemObject(buffer);
         throw std::runtime_error("GpuContext: failed to allocate cached buffer for modelID='" + modelID + "' layerID='" + layerID + "'.");
+    }
+    if (fillOnCreate) {
+        const float zero = 0.0f;
+        cl_int fillErr = clEnqueueFillBuffer(
+            queue_,
+            buffer,
+            &zero,
+            sizeof(zero),
+            0,
+            sizeof(float) * length,
+            0,
+            nullptr,
+            nullptr
+        );
+        if (fillErr != CL_SUCCESS) {
+            clReleaseMemObject(buffer);
+            throw std::runtime_error("GpuContext: failed to initialize cached buffer for modelID='" + modelID + "' layerID='" + layerID + "'.");
+        }
     }
 
     if (bufferIt == layerBuffers.end()) {
@@ -444,7 +462,7 @@ cl_mem GpuContext::getOrCreate_Input(const std::string& modelID, const std::stri
 }
 
 cl_mem GpuContext::getOrCreateOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID, size_t length) {
-    return getOrCreateCacheBuffer(OpenCLBuffer_, globalReferenceID, localReferenceID, length);
+    return getOrCreateCacheBuffer(OpenCLBuffer_, globalReferenceID, localReferenceID, length, true);
 }
 
 void GpuContext::resetOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID) {
@@ -456,8 +474,21 @@ void GpuContext::resetOpenCLBuffer(const std::string& globalReferenceID, const s
     );
 
     size_t bytes = 0;
+    cl_int infoErr = clGetMemObjectInfo(buffer, CL_MEM_SIZE, sizeof(bytes), &bytes, nullptr);
+    if (infoErr != CL_SUCCESS) {
+        throw std::runtime_error(
+            "GpuContext: failed to determine buffer size for modelID='" + globalReferenceID +
+            "' layerID='" + localReferenceID + "'."
+        );
+    }
     const float zero = 0.0f;
-    clEnqueueFillBuffer(queue_, buffer, &zero, sizeof(zero), 0, bytes, 0, nullptr, nullptr);
+    cl_int fillErr = clEnqueueFillBuffer(queue_, buffer, &zero, sizeof(zero), 0, bytes, 0, nullptr, nullptr);
+    if (fillErr != CL_SUCCESS) {
+        throw std::runtime_error(
+            "GpuContext: failed to reset buffer for modelID='" + globalReferenceID +
+            "' layerID='" + localReferenceID + "'."
+        );
+    }
 }
 
 // Releases this model's cached activation and reusable OpenCL buffers on teardown.

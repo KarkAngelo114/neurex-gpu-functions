@@ -253,5 +253,5 @@ class GpuContext {
         BufferCache OpenCLBuffer_;
 
         // Shared allocator for kernel-written buffers, growing existing cache entries as needed.
-        cl_mem getOrCreateCacheBuffer(BufferCache& store, const std::string& modelID, const std::string& layerID, size_t length);
+        cl_mem getOrCreateCacheBuffer(BufferCache& store, const std::string& modelID, const std::string& layerID, size_t length, bool fillOnCreate = false);
 };
