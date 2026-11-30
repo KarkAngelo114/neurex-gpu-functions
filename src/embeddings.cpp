@@ -125,6 +125,7 @@ Napi::Value ReturnEmbeddings_GPU(const Napi::CallbackInfo& info) {
     };
 
     clEnqueueNDRangeKernel(queue, kernel, 2, 0, globalSize, nullptr, 0, nullptr,nullptr);
+    
     clEnqueueReadBuffer(queue, gradients, CL_TRUE, 0, sizeof(float)* weightGradSize, weightGrads.Data(), 0, nullptr, nullptr);
 
 

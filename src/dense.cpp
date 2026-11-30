@@ -261,6 +261,8 @@ Napi::Value fusedFinalDeltaProjector_ForDense_GPU(const Napi::CallbackInfo& info
     auto& gpu = GpuContext::instance();
     cl_command_queue queue = gpu.queue();
     cl_kernel gradientAccumulationKernel = gpu.kernel("accumulateWeightsAndBiasGradsDense");
+    size_t weightGradsSize = weightGrads_array.ElementLength();
+    size_t biasGradsSize = biasGrads_array.ElementLength();
 
     cl_mem z_values = gpu.getZ(modelID, layerID);
     cl_mem layerInputBuffer = gpu.getInput(modelID, layerID);
@@ -268,12 +270,9 @@ Napi::Value fusedFinalDeltaProjector_ForDense_GPU(const Napi::CallbackInfo& info
     cl_mem finalDeltaBuffer = gpu.getOrCreate_Delta(modelID, layerID, static_cast<size_t>(size));
     cl_mem incoming_deltaBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_incoming_delta", static_cast<size_t>(size));
     cl_mem dAct = gpu.getOrCreate_DAct(modelID, layerID, static_cast<size_t>(size));
-    clEnqueueWriteBuffer(queue, incoming_deltaBuffer, CL_FALSE, 0, sizeof(float) * size, incomingDelta.Data(), 0, nullptr, nullptr);
-
-    size_t weightGradsSize = weightGrads_array.ElementLength();
-    size_t biasGradsSize = biasGrads_array.ElementLength();
     cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_weight_grads", weightGradsSize);
     cl_mem biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_bias_grads", biasGradsSize);
+    clEnqueueWriteBuffer(queue, incoming_deltaBuffer, CL_FALSE, 0, sizeof(float) * size, incomingDelta.Data(), 0, nullptr, nullptr);
 
     size_t scalarSize = static_cast<size_t>(size);
     size_t matrix_size[2] = {
@@ -329,9 +328,10 @@ Napi::Value fusedFinalDeltaProjector_ForDense_GPU(const Napi::CallbackInfo& info
 
     clEnqueueNDRangeKernel(queue, gradientAccumulationKernel, 2, nullptr, matrix_size, nullptr, 0, nullptr, nullptr);
 
-    clEnqueueReadBuffer(queue, finalDeltaBuffer, CL_FALSE, 0, sizeof(float) * size, finalDelta.Data(), 0, nullptr, nullptr);
-    clEnqueueReadBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightGradsSize, weightGrads_array.Data(), 0, nullptr, nullptr);
-    clEnqueueReadBuffer(queue, biasGrads, CL_TRUE, 0, sizeof(float) * biasGradsSize, biasGrads_array.Data(), 0, nullptr, nullptr);
+    // the weight and bias grads buffers are use by the optimizer kernel anyway, keyed using layerID+"_weight_grads" and layerID+"_bias_grads". Why read it back?  
+    // clEnqueueReadBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightGradsSize, weightGrads_array.Data(), 0, nullptr, nullptr);
+    // clEnqueueReadBuffer(queue, biasGrads, CL_FALSE, 0, sizeof(float) * biasGradsSize, biasGrads_array.Data(), 0, nullptr, nullptr);
+    clEnqueueReadBuffer(queue, finalDeltaBuffer, CL_TRUE, 0, sizeof(float) * size, finalDelta.Data(), 0, nullptr, nullptr);
 
     Napi::Object output = Napi::Object::New(env);
     output.Set("delta", finalDelta);

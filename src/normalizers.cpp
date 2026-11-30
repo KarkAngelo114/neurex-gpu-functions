@@ -287,8 +287,6 @@ Napi::Value LayerNormBackward_GPU(const Napi::CallbackInfo& info) {
 
     clEnqueueNDRangeKernel(queue, gradientAccumulationKernel, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr);
     
-    clEnqueueReadBuffer(queue, gammaGrads, CL_FALSE, 0, sizeof(float) * size, weight_grads.Data(), 0, nullptr, nullptr);
-    clEnqueueReadBuffer(queue, betaGrads, CL_FALSE, 0, sizeof(float) * size, bias_grads.Data(), 0, nullptr, nullptr);
     clEnqueueReadBuffer(queue, dxBuffer, CL_TRUE, 0, sizeof(float) * size, dx.Data(), 0, nullptr, nullptr);
 
     Napi::Object output = Napi::Object::New(env);

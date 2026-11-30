@@ -22,8 +22,8 @@ struct EnumeratedDevice {
 // Future self and to others: register kernel source here.
 // {`"kernel file"`,`"<kernel function name>"`}
 static std::vector<kernelDef> kernel_Definitions = {
-    {"matmul.cl", "matmul"},
-    {"delta_matmul.cl", "delta_matmul"},
+    {"dense.cl", "matmul"},
+    {"dense.cl", "delta_matmul"},
     {"convolve.cl", "convolve"},
     {"delta_convolve.cl", "delta_convolve"},
     {"maxpool.cl","maxpool"},

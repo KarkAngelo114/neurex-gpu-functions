@@ -543,8 +543,6 @@ Napi::Value fusedFinalDeltaProjector_ForTransConv_GPU(const Napi::CallbackInfo& 
 
     clEnqueueNDRangeKernel(queue, gradientAccumulationKernel, 3, nullptr, gradient_accumulation_size, nullptr, 0, nullptr, nullptr);
 
-    clEnqueueReadBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightGradsSize, weightGrads_array.Data(), 0, nullptr, nullptr);
-    clEnqueueReadBuffer(queue, biasGrads, CL_FALSE, 0, sizeof(float) * biasGradsSize, biasGrads_array.Data(), 0, nullptr, nullptr);
     clEnqueueReadBuffer(queue, finalDeltaBuffer, CL_TRUE, 0, sizeof(float) * size, finalDelta.Data(), 0, nullptr, nullptr);
 
     Napi::Object output = Napi::Object::New(env);
