@@ -5,9 +5,13 @@
 #include "globals/globals.h"
 #include "functions/functions.h"
 #include <vector>
+#include <unordered_map>
+#include "global_activations/global_activations.h"
 
 using IntArray = std::vector<int>;
 using FloatArray = std::vector<float>;
+using String = std::string;
+using Float32Array = Napi::Float32Array;
 
 static IntArray Vectorize(const Napi::Array& arr) {
     IntArray Vector;
@@ -18,102 +22,79 @@ static IntArray Vectorize(const Napi::Array& arr) {
     return Vector;
 }
 
-Napi::Value recurrentMatMul_CPU(const Napi::CallbackInfo& info) {
-    Napi::Env env = info.Env();
+static void RecurrentMatMul(float* input, Float32Array hiddenState, Float32Array z_buffer, int featureSize, int units, float* input_weights, float* recurrent_weights, float* biases) {
+    float* output = z_buffer.Data();
+    float* prevHiddenState = hiddenState.Data();
 
-    Napi::Float32Array input_data = info[0].As<Napi::Float32Array>();
-    Napi::Float32Array prevHiddenState_data = info[1].As<Napi::Float32Array>();
-    IntArray inputWeightShape = Vectorize(info[2].As<Napi::Array>());
-    IntArray recurrentWeightShape = Vectorize(info[3].As<Napi::Array>());
-    Napi::Float32Array weight_data = info[4].As<Napi::Float32Array>(); // [...inputWeights, ...recurrentWeights]
-    Napi::Float32Array biases_array = info[5].As<Napi::Float32Array>();
-    
-
-    int inputSize = inputWeightShape[0];
-    int units = inputWeightShape[1];
-    int range_input_weights = inputSize * units;
-
-    Napi::Float32Array output_data = Napi::Float32Array::New(env, units);
-    Napi::Float32Array input_weights_data = subarray(env, weight_data, 0, range_input_weights);
-    Napi::Float32Array recurrent_weights_data = subarray(env, weight_data, range_input_weights, range_input_weights + recurrentWeightShape[0] * recurrentWeightShape[1]);
-
-    float* input = input_data.Data();
-    float* prevHiddenState = prevHiddenState_data.Data();
-    float* input_weights = input_weights_data.Data();
-    float* recurrent_weights = recurrent_weights_data.Data();
-    float* biases = biases_array.Data();
-    float* output = output_data.Data();
-
-    #pragma omp parallel for schedule(static)
     for (int j = 0; j < units; j++) {
         float z = biases[j];
 
-        
-        for (size_t i = 0; i < inputSize; i++) {
+        for (int i = 0; i < inputSize; i++) {
             z += input[i] * input_weights[i * units + j];
         }
 
-        
-        for (size_t h = 0; h < units; h++) {
+        for (int h = 0; h < units; h++) {
             z += prevHiddenState[h] * recurrent_weights[h * units + j];
         }
 
         output[j] = z;
     }
-    
-    return output_data;
-
 }
 
-Napi::Value recurrentTimeDelta_CPU(const Napi::CallbackInfo& info) {
+Napi::Value RecurrentForward_CPU(Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
-    Napi::Float32Array delta_array = info[0].As<Napi::Float32Array>();
-    IntArray inputWeightShape = Vectorize(info[1].As<Napi::Array>());
-    IntArray recurrentWeightShape = Vectorize(info[2].As<Napi::Array>());
-    Napi::Float32Array weight_data = info[3].As<Napi::Float32Array>(); // [...inputWeights, ...recurrentWeights]
+    Float32Array input_array = info[0].as<Napi::Float32Array>();
+    IntArray weightShape = Vectorize(info[1].As<Napi::Array>());
+    Float32Array weights_array = info[2].As<Napi::Float32Array>(); // [input_weights..., recurrent_weights...]
+    Float32Array biases_array = info[3].As<Napi::Float32Array>();
+    int seqLen = info[4].As<Napi::Number>().Int32Value();
+    bool returnSequence = info[5].As<Napi::Boolean>().Value();
+    String activationFunction = info[6].As<Napi::String>().Utf8Value();
+    String modelID = info[7].As<Napi::String>().Utf8Value();
+    String layerID = info[8].As<Napi::String>().Utf8Value();
 
-    int a = inputWeightShape[0];
-    int b = inputWeightShape[1];
-    int c = recurrentWeightShape[0];
-    int d = recurrentWeightShape[1];
+    int featureSize = weightShape[0];
+    int units = weightShape[1];
+    int input_weight_size = featureSize * units;
+    int recurrent_weight_Size = units * units;
 
-    int offset = a * b;
-    int length = c * d;
+    std::unordered_map<std::string, void(*)(Napi::Float32Array& referenceDataBuffer, Napi::Float32Array& bufferToWriteOn)> activations = {
+        {"linear", LINEAR},
+        {"relu", RELU},
+        {"sigmoid", SIGMOID},
+        {"tanh", TANH},
+        {"softmax", SOFTMAX}
+    };
 
-    Napi::Float32Array weights_array = subarray(env, weight_data, offset, offset + length); // get the recurrent weights
-    Napi::Float32Array output_data = Napi::Float32Array::New(env, delta_array.ElementLength());
+    float* input_weights = subarray(env, weights_array, 0, input_weight_size).Data();
+    float* recurrent_weights = subarray(env, weights_array, input_weight_size, input_weight_size + recurrent_weight_Size).Data();
+    
+    Float32Array all_z_values = Float32Array::New(env, seqLen * units);
+    Float32Array all_hidden_states = Float32Array::New(env, seqLen * units);
+    Float32Array hiddenState = Float32Array::New(env, units);
+    Float32Array z_buffer = Float32Array::New(env, units);
+    
 
-    float* delta = delta_array.Data();
-    float* weights = weights_array.Data();
-    float* output = output_data.Data();
+    // looping through the sequence of input features
+    for (int i = 0; i < seqLen; i++) {
+        int seq_start = i * featureSize;
+        float* inputFeature= = subarray(env, input_array, seq_start, seq_start + featureSize).Data();
 
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < c; i++) {
-        float sum = 0.0f;
-        int offset = i * c;
+        RecurrentMatMul(inputFeature, hiddenState, z_buffer, featureSize, units, input_weights, recurrent_weight_Size, biases_array.Data());
 
-        
-        for (size_t j = 0; j < d; j++) {
-            sum += weights[offset + j]  * delta[j];
-        }
+        activations[activationFunction](z_buffer, hiddenState);
 
-        output[i] = sum;
+        writeToBuffer(env, z_buffer, all_z_values, t * units);
+
+        writeToBuffer(env, hiddenState, all_hidden_states, t * units);
     }
-
-    return output_data;
-
 }
 
-Napi::Value recurrentMatMulWrapper(const Napi::CallbackInfo& info) {
-    return recurrentMatMul_CPU(info);
-}
-
-Napi::Value recurrentTimeDeltaWrapper(const Napi::CallbackInfo& info) {
-    return recurrentTimeDelta_CPU(info);
+Napi::Value RecurrentForward_wrapper(Napi::CallbackInfo& info) {
+    return RecurrentForward_CPU(info);
 }
 
 void recurrentFunc(const Napi::Env env, const Napi::Object exports) {
-    exports.Set("recurrentMatMul", Napi::Function::New(env, recurrentMatMulWrapper));
-    exports.Set("recurrentTimeDelta", Napi::Function::New(env, recurrentTimeDeltaWrapper));
+   
 }

@@ -1,5 +1,6 @@
 #include <napi.h>
 #include "functions.h"
+#include <cstring>
 #include <vector>
 
 using NapiArrayChunk = std::vector<Napi::Float32Array>;
@@ -67,4 +68,29 @@ std::vector<const float*> ExtractFloat32ArrayPointers(const Napi::Array& jsArray
         pointers[i] = el.IsTypedArray() ? el.As<Napi::Float32Array>().Data() : nullptr;
     }
     return pointers;
+}
+
+
+/**
+ * Copies the source buffer into the destination buffer at the given element offset.
+ * Throws a RangeError if the source does not fit, matching Float32Array.prototype.set.
+ * @param env NAPI env variable
+ * @param source_buffer source buffer where the data comes from
+ * @param destination_buffer destination buffer that receives the values
+ * @param begin starting element index in the destination buffer
+*/
+void writeToBuffer(const Napi::Env env, const Napi::Float32Array& source_buffer, const Napi::Float32Array& destination_buffer, int begin) {
+    const size_t destinationLength = destination_buffer.ElementLength();
+    const size_t sourceLength = source_buffer.ElementLength();
+    const size_t offset = begin < 0 ? 0 : static_cast<size_t>(begin);
+
+    if (begin < 0 || offset > destinationLength || sourceLength > destinationLength - offset) {
+        Napi::RangeError::New(env, "Source buffer does not fit in destination buffer at the given offset")
+            .ThrowAsJavaScriptException();
+        return;
+    }
+
+    if (sourceLength > 0) {
+        std::memmove(destination_buffer.Data() + offset, source_buffer.Data(), sourceLength * sizeof(float));
+    }
 }
