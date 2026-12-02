@@ -49,10 +49,9 @@ Napi::Value RecurrentForward_CPU(Napi::CallbackInfo& info) {
     Float32Array weights_array = info[2].As<Napi::Float32Array>(); // [input_weights..., recurrent_weights...]
     Float32Array biases_array = info[3].As<Napi::Float32Array>();
     int seqLen = info[4].As<Napi::Number>().Int32Value();
-    bool returnSequence = info[5].As<Napi::Boolean>().Value();
-    String activationFunction = info[6].As<Napi::String>().Utf8Value();
-    String modelID = info[7].As<Napi::String>().Utf8Value();
-    String layerID = info[8].As<Napi::String>().Utf8Value();
+    String activationFunction = info[5].As<Napi::String>().Utf8Value();
+    String modelID = info[6].As<Napi::String>().Utf8Value();
+    String layerID = info[7].As<Napi::String>().Utf8Value();
 
     int featureSize = weightShape[0];
     int units = weightShape[1];
@@ -81,14 +80,19 @@ Napi::Value RecurrentForward_CPU(Napi::CallbackInfo& info) {
         int seq_start = i * featureSize;
         float* inputFeature= = subarray(env, input_array, seq_start, seq_start + featureSize).Data();
 
-        RecurrentMatMul(inputFeature, hiddenState, z_buffer, featureSize, units, input_weights, recurrent_weight_Size, biases_array.Data());
+        RecurrentMatMul(inputFeature, hiddenState, z_buffer, featureSize, units, input_weights, recurrent_weights, biases_array.Data());
 
         activations[activationFunction](z_buffer, hiddenState);
 
         writeToBuffer(env, z_buffer, all_z_values, t * units);
-
         writeToBuffer(env, hiddenState, all_hidden_states, t * units);
     }
+
+    Napi::Object output = Napi::Object::New(env);
+    output.Set("activatedOutput", all_hidden_states);
+    output.Set("z_values", all_z_values);
+
+    return output;
 }
 
 Napi::Value RecurrentForward_wrapper(Napi::CallbackInfo& info) {
@@ -96,5 +100,5 @@ Napi::Value RecurrentForward_wrapper(Napi::CallbackInfo& info) {
 }
 
 void recurrentFunc(const Napi::Env env, const Napi::Object exports) {
-   
+   exports.Set("recurrentForward", Napi::Function::New(env, RecurrentForward_wrapper));
 }

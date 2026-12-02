@@ -6,22 +6,6 @@
 #include <cmath>
 #include <initializer_list>
 
-static bool validateBatchSize(Napi::Env env, int batchSize) {
-    if (batchSize > 0) return true;
-
-    Napi::RangeError::New(env, "batchSize must be a positive integer.").ThrowAsJavaScriptException();
-    return false;
-}
-
-static bool validateArrayLengths(Napi::Env env, size_t expectedLength, std::initializer_list<size_t> lengths) {
-    for (size_t length : lengths) {
-        if (length != expectedLength) {
-            Napi::RangeError::New(env, "Optimizer parameter, gradient, and state arrays must have matching lengths.").ThrowAsJavaScriptException();
-            return false;
-        }
-    }
-    return true;
-}
 
 Napi::Value SGD_GPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
@@ -35,16 +19,7 @@ Napi::Value SGD_GPU(const Napi::CallbackInfo& info) {
     float lr = info[6].As<Napi::Number>().FloatValue();
     float momentum = info[7].As<Napi::Number>().FloatValue();
     int batchSize = info[8].As<Napi::Number>().Int32Value();
-
-    if (!validateBatchSize(env, batchSize)) return env.Undefined();
-
     bool useBias = info[9].As<Napi::Boolean>().Value();
-    
-    if (!validateArrayLengths(env, weights_array.ElementLength(), {weight_grads.ElementLength(), weight_velocity.ElementLength()}) ||
-        (useBias && !validateArrayLengths(env, biases_array.ElementLength(), {biases_grads.ElementLength(), biases_velocity.ElementLength()}))) {
-        return env.Undefined();
-    }
-
     std::string modelID = info[10].As<Napi::String>().Utf8Value();
     std::string layerID = info[11].As<Napi::String>().Utf8Value();
 
@@ -69,7 +44,6 @@ Napi::Value SGD_GPU(const Napi::CallbackInfo& info) {
         biasVelocity = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_bias_velocity", biasSize);
         biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_bias_grads", biasSize);
     }
-    clEnqueueWriteBuffer(queue, weightGrads, CL_FALSE, 0, sizeof(float) * weightSize, weight_grads.Data(), 0, nullptr, nullptr);
 
     const int weightSizeInt = static_cast<int>(weightSize);
     const int biasSizeInt = static_cast<int>(biasSize);
@@ -94,11 +68,9 @@ Napi::Value SGD_GPU(const Napi::CallbackInfo& info) {
         clEnqueueNDRangeKernel(queue, bias_update_kernel, 1, 0, &biasSize, nullptr, 0, nullptr, nullptr);
 
         clEnqueueReadBuffer(queue, biases, CL_FALSE, 0, sizeof(float)* biasSize, biases_array.Data(), 0, nullptr, nullptr);
-        clEnqueueReadBuffer(queue, biasVelocity, CL_FALSE, 0, sizeof(float)* biasSize, biases_velocity.Data(), 0, nullptr, nullptr);
     }
 
-    clEnqueueReadBuffer(queue, weights, CL_FALSE, 0, sizeof(float)* weightSize, weights_array.Data(), 0, nullptr, nullptr);
-    clEnqueueReadBuffer(queue, weightVelocity, CL_TRUE, 0, sizeof(float)* weightSize, weight_velocity.Data(), 0, nullptr, nullptr);
+    clEnqueueReadBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* weightSize, weights_array.Data(), 0, nullptr, nullptr);
 
     Napi::Object output = Napi::Object::New(env);
     output.Set("weights", weights_array);
@@ -125,12 +97,7 @@ Napi::Value SGD_CPU(const Napi::CallbackInfo& info) {
     float lr = info[6].As<Napi::Number>().FloatValue();
     float momentum = info[7].As<Napi::Number>().FloatValue();
     int batchSize = info[8].As<Napi::Number>().Int32Value();
-    if (!validateBatchSize(env, batchSize)) return env.Undefined();
     bool useBias = info[9].As<Napi::Boolean>().Value();
-    if (!validateArrayLengths(env, weights_array.ElementLength(), {weight_grads.ElementLength(), weight_velocity.ElementLength()}) ||
-        (useBias && !validateArrayLengths(env, biases_array.ElementLength(), {biases_grads.ElementLength(), biases_velocity.ElementLength()}))) {
-        return env.Undefined();
-    }
 
     int weightSize = weights_array.ElementLength();
     int biasSize = biases_array.ElementLength();
@@ -182,16 +149,7 @@ Napi::Value Adam_GPU(const Napi::CallbackInfo& info) {
     float beta2 = info[11].As<Napi::Number>().FloatValue();
     float epsilon = info[12].As<Napi::Number>().FloatValue();
     int batchSize = info[13].As<Napi::Number>().Int32Value();
-    if (!validateBatchSize(env, batchSize)) return env.Undefined();
-    if (stateT <= 0) {
-        Napi::RangeError::New(env, "Adam stateT must be a positive integer.").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
     bool useBias = info[14].As<Napi::Boolean>().Value();
-    if (!validateArrayLengths(env, weights_array.ElementLength(), {weight_grads.ElementLength(), m_weights.ElementLength(), v_weights.ElementLength()}) ||
-        (useBias && !validateArrayLengths(env, biases_array.ElementLength(), {biases_grads.ElementLength(), m_biases.ElementLength(), v_biases.ElementLength()}))) {
-        return env.Undefined();
-    }
     std::string modelID = info[15].As<Napi::String>().Utf8Value();
     std::string layerID = info[16].As<Napi::String>().Utf8Value();
 
@@ -212,6 +170,7 @@ Napi::Value Adam_GPU(const Napi::CallbackInfo& info) {
     cl_mem mBiasStateBuffer = nullptr;
     cl_mem vBiasStateBuffer = nullptr;
     cl_mem biasGrads = nullptr;
+
     if (useBias) {
         biases = gpu.getBiases(modelID, layerID);
         mBiasStateBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_m_bias_state_buffer", biasSize);
@@ -248,14 +207,10 @@ Napi::Value Adam_GPU(const Napi::CallbackInfo& info) {
         clSetKernelArg(bias_update_kernel, 9, sizeof(int), &biasSizeInt);
         clSetKernelArg(bias_update_kernel, 10, sizeof(int), &batchSize);
         clEnqueueNDRangeKernel(queue, bias_update_kernel, 1, 0, &biasSize, nullptr, 0, nullptr, nullptr);
+
         clEnqueueReadBuffer(queue, biases, CL_FALSE, 0, sizeof(float)* biasSize, biases_array.Data(), 0, nullptr, nullptr );
-        clEnqueueReadBuffer(queue, mBiasStateBuffer, CL_FALSE, 0, sizeof(float)* biasSize, m_biases.Data(), 0, nullptr, nullptr);
-        clEnqueueReadBuffer(queue, vBiasStateBuffer, CL_FALSE, 0, sizeof(float)* biasSize, v_biases.Data(), 0, nullptr, nullptr);
     }
 
-    
-    clEnqueueReadBuffer(queue, mWeightStateBuffer, CL_FALSE, 0, sizeof(float)* weightSize, m_weights.Data(), 0, nullptr, nullptr);
-    clEnqueueReadBuffer(queue, vWeightStateBuffer, CL_FALSE, 0, sizeof(float)* weightSize, v_weights.Data(), 0, nullptr, nullptr);
     clEnqueueReadBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* weightSize, weights_array.Data(), 0, nullptr, nullptr );
 
     Napi::Object output = Napi::Object::New(env);
@@ -290,16 +245,7 @@ Napi::Value Adam_CPU(const Napi::CallbackInfo& info) {
     float beta2 = info[11].As<Napi::Number>().FloatValue();
     float epsilon = info[12].As<Napi::Number>().FloatValue();
     int batchSize = info[13].As<Napi::Number>().Int32Value();
-    if (!validateBatchSize(env, batchSize)) return env.Undefined();
-    if (stateT <= 0) {
-        Napi::RangeError::New(env, "Adam stateT must be a positive integer.").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
     bool useBias = info[14].As<Napi::Boolean>().Value();
-    if (!validateArrayLengths(env, weights.ElementLength(), {weightGrads.ElementLength(), m_weights.ElementLength(), v_weights.ElementLength()}) ||
-        (useBias && !validateArrayLengths(env, biases.ElementLength(), {biasGrads.ElementLength(), m_biases.ElementLength(), v_biases.ElementLength()}))) {
-        return env.Undefined();
-    }
 
     int weightSize = weights.ElementLength();
     int biasSize = biases.ElementLength();
@@ -367,12 +313,7 @@ Napi::Value RMSProp_GPU(const Napi::CallbackInfo& info) {
     float epsilon = info[7].As<Napi::Number>().FloatValue();
     float decayRate = info[8].As<Napi::Number>().FloatValue();
     int batchSize = info[9].As<Napi::Number>().Int32Value();
-    if (!validateBatchSize(env, batchSize)) return env.Undefined();
     bool useBias = info[10].As<Napi::Boolean>().Value();
-    if (!validateArrayLengths(env, weights_array.ElementLength(), {weightGrads.ElementLength(), sqAvg_weights.ElementLength()}) ||
-        (useBias && !validateArrayLengths(env, biases_array.ElementLength(), {biasGrads.ElementLength(), sqAvg_biases.ElementLength()}))) {
-        return env.Undefined();
-    }
     std::string modelID = info[11].As<Napi::String>().Utf8Value();
     std::string layerID = info[12].As<Napi::String>().Utf8Value();
 
@@ -391,6 +332,7 @@ Napi::Value RMSProp_GPU(const Napi::CallbackInfo& info) {
     cl_mem biases = nullptr;
     cl_mem sqAvgBiasBuffer = nullptr;
     cl_mem biasGradsBuffer = nullptr;
+
     if (useBias) {
         biases = gpu.getBiases(modelID, layerID);
         sqAvgBiasBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_sqAvg_bias_buffer", biasSize);
@@ -423,10 +365,8 @@ Napi::Value RMSProp_GPU(const Napi::CallbackInfo& info) {
         clEnqueueNDRangeKernel(queue, bias_update_kernel, 1, 0, &biasSize, nullptr, 0, nullptr, nullptr);
 
         clEnqueueReadBuffer(queue, biases, CL_FALSE, 0, sizeof(float)* biasSize, biases_array.Data(), 0, nullptr, nullptr);
-        clEnqueueReadBuffer(queue, sqAvgBiasBuffer, CL_FALSE, 0, sizeof(float)* biasSize, sqAvg_biases.Data(), 0, nullptr, nullptr);
     }
     
-    clEnqueueReadBuffer(queue, sqAvgWeightBuffer, CL_FALSE, 0, sizeof(float)* weightSize, sqAvg_weights.Data(), 0, nullptr, nullptr);
     clEnqueueReadBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* weightSize, weights_array.Data(), 0, nullptr, nullptr);
 
     Napi::Object output = Napi::Object::New(env);
@@ -455,12 +395,7 @@ Napi::Value RMSProp_CPU(const Napi::CallbackInfo& info) {
     float epsilon = info[7].As<Napi::Number>().FloatValue();
     float decayRate = info[8].As<Napi::Number>().FloatValue();
     int batchSize = info[9].As<Napi::Number>().Int32Value();
-    if (!validateBatchSize(env, batchSize)) return env.Undefined();
     bool useBias = info[10].As<Napi::Boolean>().Value();
-    if (!validateArrayLengths(env, weights.ElementLength(), {weightGrads.ElementLength(), sqAvg_weights.ElementLength()}) ||
-        (useBias && !validateArrayLengths(env, biases.ElementLength(), {biasGrads.ElementLength(), sqAvg_biases.ElementLength()}))) {
-        return env.Undefined();
-    }
 
     int weightSize = weights.ElementLength();
     int biasSize = biases.ElementLength();
