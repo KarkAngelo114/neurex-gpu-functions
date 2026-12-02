@@ -44,7 +44,7 @@ static void RecurrentMatMul(float* input, Float32Array hiddenState, Float32Array
 Napi::Value RecurrentForward_CPU(Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
-    Float32Array input_array = info[0].as<Napi::Float32Array>();
+    Float32Array input_array = info[0].As<Napi::Float32Array>();
     IntArray weightShape = Vectorize(info[1].As<Napi::Array>());
     Float32Array weights_array = info[2].As<Napi::Float32Array>(); // [input_weights..., recurrent_weights...]
     Float32Array biases_array = info[3].As<Napi::Float32Array>();
