@@ -79,7 +79,7 @@ std::vector<const float*> ExtractFloat32ArrayPointers(const Napi::Array& jsArray
  * @param destination_buffer destination buffer that receives the values
  * @param begin starting element index in the destination buffer
 */
-void writeToBuffer(const Napi::Env env, const Napi::Float32Array& source_buffer, const Napi::Float32Array& destination_buffer, int begin) {
+void writeToBuffer(const Napi::Env env, const Napi::Float32Array& source_buffer, Napi::Float32Array& destination_buffer, int begin) {
     const size_t destinationLength = destination_buffer.ElementLength();
     const size_t sourceLength = source_buffer.ElementLength();
     const size_t offset = begin < 0 ? 0 : static_cast<size_t>(begin);
