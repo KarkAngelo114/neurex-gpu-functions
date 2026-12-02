@@ -22,7 +22,7 @@ static IntArray Vectorize(const Napi::Array& arr) {
     return Vector;
 }
 
-static void RecurrentMatMul(float* input, Float32Array hiddenState, Float32Array z_buffer, int featureSize, int units, float* input_weights, float* recurrent_weights, float* biases) {
+static void RecurrentMatMul(float* input, Float32Array hiddenState, Float32Array z_buffer, int inputSize, int units, float* input_weights, float* recurrent_weights, float* biases) {
     float* output = z_buffer.Data();
     float* prevHiddenState = hiddenState.Data();
 
