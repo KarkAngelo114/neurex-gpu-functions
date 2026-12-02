@@ -41,7 +41,7 @@ static void RecurrentMatMul(float* input, Float32Array hiddenState, Float32Array
     }
 }
 
-Napi::Value RecurrentForward_CPU(Napi::CallbackInfo& info) {
+Napi::Value RecurrentForward_CPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
     Float32Array input_array = info[0].As<Napi::Float32Array>();
@@ -95,7 +95,7 @@ Napi::Value RecurrentForward_CPU(Napi::CallbackInfo& info) {
     return output;
 }
 
-Napi::Value RecurrentForward_wrapper(Napi::CallbackInfo& info) {
+Napi::Value RecurrentForward_wrapper(const Napi::CallbackInfo& info) {
     return RecurrentForward_CPU(info);
 }
 
