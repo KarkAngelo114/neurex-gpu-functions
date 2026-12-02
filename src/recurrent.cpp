@@ -78,14 +78,14 @@ Napi::Value RecurrentForward_CPU(Napi::CallbackInfo& info) {
     // looping through the sequence of input features
     for (int i = 0; i < seqLen; i++) {
         int seq_start = i * featureSize;
-        float* inputFeature= = subarray(env, input_array, seq_start, seq_start + featureSize).Data();
+        float* inputFeature = subarray(env, input_array, seq_start, seq_start + featureSize).Data();
 
         RecurrentMatMul(inputFeature, hiddenState, z_buffer, featureSize, units, input_weights, recurrent_weights, biases_array.Data());
 
         activations[activationFunction](z_buffer, hiddenState);
 
-        writeToBuffer(env, z_buffer, all_z_values, t * units);
-        writeToBuffer(env, hiddenState, all_hidden_states, t * units);
+        writeToBuffer(env, z_buffer, all_z_values, i * units);
+        writeToBuffer(env, hiddenState, all_hidden_states, i * units);
     }
 
     Napi::Object output = Napi::Object::New(env);
