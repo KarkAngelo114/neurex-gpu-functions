@@ -355,23 +355,9 @@ Napi::Value fusedFinalDeltaProjector_ForDense_CPU(const Napi::CallbackInfo& info
     std::string modelID = info[9].As<Napi::String>().Utf8Value();
     std::string layerID = info[10].As<Napi::String>().Utf8Value();
 
-    if (weightShape.size() != 2) {
-        Napi::TypeError::New(env, "Dense weight shape must have 2 dimensions").ThrowAsJavaScriptException();
-        return env.Null();
-    }
-
     int inputSize = weightShape[0];
     int outputSize = weightShape[1];
-
     int size = incomingDelta.ElementLength();
-    if (inputSize <= 0 || outputSize <= 0 || size != outputSize ||
-        zs_array.ElementLength() != size || layerOutput.ElementLength() != size ||
-        layerInput.ElementLength() != inputSize ||
-        weightGrads_array.ElementLength() != inputSize * outputSize ||
-        biasGrads_array.ElementLength() != outputSize) {
-        Napi::RangeError::New(env, "Dense gradient inputs do not match the provided weight shape").ThrowAsJavaScriptException();
-        return env.Null();
-    }
 
     Napi::Float32Array finalDelta = getOrCreateBuffer(env, modelID, layerID + "_final_delta", size);
 

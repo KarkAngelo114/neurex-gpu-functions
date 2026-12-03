@@ -9,27 +9,19 @@ using NapiArrayChunk = std::vector<Napi::Float32Array>;
  * Gets a new Float32Array view of the ArrayBuffer passed to this function, referencing the elements at begin, inclusive, up to end, exclusive.
  *
  * @param env Napi env variable
- * @param float32array float32Array buffer
+ * @param BufferSource float32Array buffer
  * @param begin The index of the beginning of the array.
  * @param end The index of the end of the array.
  */
-Napi::Float32Array subarray(const Napi::Env env, const Napi::Float32Array& float32Array, int begin, int end) {
-    size_t arrayLength = float32Array.ElementLength();
-
-    // 1. Boundary checking
-    if (begin < 0 || end < 0 || begin > end || begin > arrayLength || end > arrayLength) {
-        std::string msg = "Invalid subarray range [" + std::to_string(begin) + ", " + std::to_string(end) + "] for array length " + std::to_string(arrayLength);
-        Napi::RangeError::New(env, msg).ThrowAsJavaScriptException();
-        return Napi::Float32Array(); // Returns empty/null Napi handle after throwing
-    }
-
-    // 2. Calculate offsets in bytes
+Napi::Float32Array subarray(const Napi::Env env, const Napi::Float32Array& BufferSource, int begin, int end) {
+    size_t arrayLength = BufferSource.ElementLength();
+    
     size_t elementSize = sizeof(float);
-    size_t byteOffset = float32Array.ByteOffset() + (begin * elementSize);
+    size_t byteOffset = BufferSource.ByteOffset() + (begin * elementSize);
     size_t length = end - begin;
 
-    // 3. Create a view on the existing ArrayBuffer
-    return Napi::Float32Array::New(env, length, float32Array.ArrayBuffer(), byteOffset);
+
+    return Napi::Float32Array::New(env, length, BufferSource.ArrayBuffer(), byteOffset);
 }
 
 Napi::Float32Array concatenateFloat32Array(const Napi::Env env, const NapiArrayChunk& chunks) {
