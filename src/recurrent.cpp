@@ -426,9 +426,7 @@ Napi::Value RecurrentBackward_GPU(const Napi::CallbackInfo& info) {
 
         if (activationType == "softmax") {
             // Softmax couples every unit, so compute this timestep's derivative on the host.
-            clEnqueueReadBuffer(
-                queue, hiddenSequence, CL_TRUE, sizeof(float) * timestepOffset,
-                sizeof(float) * units, hostProbabilities.data(), 0, nullptr, nullptr);
+            clEnqueueReadBuffer(queue, hiddenSequence, CL_FALSE, sizeof(float) * timestepOffset, sizeof(float) * units, hostProbabilities.data(), 0, nullptr, nullptr);
             clEnqueueReadBuffer(queue, futureDelta, CL_TRUE, 0, sizeof(float) * units, hostDeltaVector.data(), 0, nullptr, nullptr);
 
             if (!deltaIncludesDerivative) {
@@ -447,7 +445,7 @@ Napi::Value RecurrentBackward_GPU(const Napi::CallbackInfo& info) {
                 }
                 hostDeltaVector[j] = softmaxDelta;
             }
-            clEnqueueWriteBuffer(queue, deltaStep, CL_TRUE, 0, sizeof(float) * units, hostDeltaVector.data(), 0, nullptr, nullptr);
+            clEnqueueWriteBuffer(queue, deltaStep, CL_FALSE, 0, sizeof(float) * units, hostDeltaVector.data(), 0, nullptr, nullptr);
         } else {
             // element-wise activation derivative of this timestep
             clEnqueueCopyBuffer(queue, zSequence, zStep, sizeof(float) * timestepOffset, 0, sizeof(float) * units, 0, nullptr, nullptr);

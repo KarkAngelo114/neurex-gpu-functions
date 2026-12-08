@@ -7,6 +7,7 @@
 #include <vector>
 using IntArray = std::vector<int>;
 using FloatArray = std::vector<float>;
+using String = std::string;
 
 static IntArray Vectorize(const Napi::Array& arr) {
     IntArray VectorArray;
@@ -193,16 +194,27 @@ Napi::Value CCE_CPU(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value SCCE_CPU(const Napi::CallbackInfo& info) {
-    Napi::Env env = info.Env();
-    Napi::Float32Array preds = info[0].As<Napi::Float32Array>();
-    IntArray actual_label = Vectorize(info[1].As<Napi::Array>());
-    float epsilon = (float)info[2].As<Napi::Number>().DoubleValue();
+    
+    Napi::Float32Array X = info[0].As<Napi::Float32Array>(); // predictions array
+    Napi::Int32Array Y = info[1].As<Napi::Int32Array>(); // indexes 
+    float epsilon = info[2].As<Napi::Number>().FloatValue();
+    int ignore_index = info[3].As<Napi::Number>().Int32Value();
 
-    float* p = preds.Data();
+    float loss = 0.0f;
+    int validCount = 0;
+    float* preds = X.Data();
+    int* acts = Y.Data();
 
-    float val = std::max(p[actual_label[0]], epsilon);
+    #pragma omp unroll partial(4)
+    for (int i = 0; i < Y.ElementLength(); i++) {
+        if (ignore_index >= 0 && acts[i] === ignore_index) continue;
 
-    return Napi::Number::New(env, -std::log(val));
+        const p = std::max(preds[acts[i]], epsilon);
+        loss -= std::log(p);
+        validCount++;
+    }
+
+    return validCount == 0 ? 0 : (loss / validCount);
 }
 
 Napi::Value BCE_GPU(const Napi::CallbackInfo& info) {
