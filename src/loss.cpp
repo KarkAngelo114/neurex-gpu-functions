@@ -194,6 +194,7 @@ Napi::Value CCE_CPU(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value SCCE_CPU(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
     
     Napi::Float32Array X = info[0].As<Napi::Float32Array>(); // predictions array
     Napi::Int32Array Y = info[1].As<Napi::Int32Array>(); // indexes 
@@ -205,16 +206,15 @@ Napi::Value SCCE_CPU(const Napi::CallbackInfo& info) {
     float* preds = X.Data();
     int* acts = Y.Data();
 
-    #pragma omp unroll partial(4)
     for (int i = 0; i < Y.ElementLength(); i++) {
-        if (ignore_index >= 0 && acts[i] === ignore_index) continue;
+        if (ignore_index >= 0 && acts[i] == ignore_index) continue;
 
-        const p = std::max(preds[acts[i]], epsilon);
+        float p = std::max(preds[acts[i]], epsilon);
         loss -= std::log(p);
         validCount++;
     }
 
-    return validCount == 0 ? 0 : (loss / validCount);
+    return Napi::Number::New(env, validCount == 0 ? 0.0f : (loss / validCount));
 }
 
 Napi::Value BCE_GPU(const Napi::CallbackInfo& info) {
