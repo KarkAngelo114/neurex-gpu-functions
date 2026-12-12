@@ -1,0 +1,236 @@
+#include <napi.h>
+#include <unordered_map>
+#include "global_activations/global_activations.h"
+#include <omp.h>
+#include <CL/cl.h>
+#include <vector>
+#include "functions/functions.h"
+#include "globals/globals.h"
+using IntArray = std::vector<int>;
+using Float32Array = Napi::Float32Array;
+using String = std::string;
+using Object = Napi::Object;
+using ACTIVATION_MAP = std::unordered_map<std::string, void(*)(Napi::Float32Array& referenceDataBuffer, Napi::Float32Array& bufferToWriteOn)>; 
+
+static IntArray Vectorize(const Napi::Array& arr) {
+    IntArray VectorArray;
+    VectorArray.reserve(arr.Length());
+    for (uint32_t i = 0; i < arr.Length(); i++) {
+        VectorArray.push_back(arr.Get(i).As<Napi::Number>().Int32Value());
+    }
+    return VectorArray;
+}
+
+static void MatMul(float* input, float* weights, float* biases, Napi::Float32Array& outputBufferSource, int inputSize, int outputSize) {
+    float* output = outputBufferSource.Data();
+
+    #pragma omp unroll partial(4)
+    for (int i = 0; i < outputSize; i++) {
+        output[i] = biases[i];
+    }
+
+    for (int i = 0; i < inputSize; i++) {
+        const float v = input[i];
+        const int offset = i * outputSize;
+
+        #pragma omp unroll partial(4)
+        for (int j = 0; j < outputSize; j++) {
+            output[j] += v * weights[offset + j];
+        }
+    }
+}
+
+static void TransposedMatmul(float* input, float* weights, Napi::Float32Array& outputBufferSource, int inputSize, int outputSize) {
+    float* output = outputBufferSource.Data();
+
+    for (int i = 0; i < inputSize; i++) {
+        float sum = 0.0f;
+        size_t offset = i * outputSize;
+
+        #pragma omp unroll partial(4)        
+        for (size_t j = 0; j < outputSize; j++) {
+            sum += weights[offset + j] * input[j];
+        }
+
+        output[i] = sum;
+    }
+}
+
+static void Element_Wise_Mul(float* arr1, float* arr2, Napi::Float32Array& outputBufferSource, int size) {
+    float* output = outputBufferSource.Data();
+
+    #pragma omp unroll partial(4)
+    for (int i = 0; i < size; i++) {
+        output[i] = arr1[i] * arr2[i];
+    }
+}
+
+static void AccumulateGradient(float* layerInput, float* d_t, float* weightGrads, float* biasGrads, int inputSize, int outputSize) {
+    // `d_t` is the projected delta of the current timestep. Weights and biases are shared across timesteps,
+    // so every timestep accumulates into the same gradient buffers.
+    
+    #pragma omp parallel for
+    for (int i = 0; i < outputSize; i++) {
+        biasGrads[i] += d_t[i];
+    }
+
+    for (int i = 0; i < inputSize; i++) {
+        float inputVal = layerInput[i];
+        int rowStart = i * outputSize;
+
+        #pragma omp unroll partial(4)
+        for (int j = 0; j < outputSize; j++) {
+            weightGrads[rowStart + j] += inputVal * d_t[j];
+        }
+    }
+}
+
+Napi::Value positionalDenseForward_CPU(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    Float32Array input_array = info[0].As<Napi::Float32Array>();
+    Float32Array weights_array = info[1].As<Napi::Float32Array>();
+    Float32Array biases_array = info[2].As<Napi::Float32Array>();
+    IntArray weightShape = Vectorize(info[3].As<Napi::Array>());
+    int seqLen = info[4].As<Napi::Number>().Int32Value();
+    String activation_type = info[5].As<Napi::String>().Utf8Value();
+
+    ACTIVATION_MAP activations = {
+        {"linear", LINEAR},
+        {"relu", RELU},
+        {"sigmoid", SIGMOID},
+        {"tanh", TANH},
+        {"softmax", SOFTMAX}
+    };
+
+    int featureSize = weightShape[0];
+    int units = weightShape[1];
+
+    float* weights = weights_array.Data();
+    float* biases = biases_array.Data();
+
+    // reusable buffers 
+    Float32Array z_t = Float32Array::New(env, units);
+    Float32Array o_t = Float32Array::New(env, units);
+
+    // final buffers
+    Float32Array activatedOutput = Float32Array::New(env, seqLen * units);
+    Float32Array z_values = Float32Array::New(env, seqLen * units);
+
+    // positional dense process input feature per timestep unlike classic dense that takes the whole input vector and projects them to weight matrix
+    for (int t = 0; t < seqLen; t++) {
+        int start_offset = t * featureSize;
+        int output_offset = t * units;
+        
+        float* input = subarray(env, input_array, start_offset, start_offset + featureSize).Data();
+
+        // perform a matmul to input feature per timestep
+        MatMul(input, weights, biases, z_t, featureSize, units);
+
+        // run activation output
+        activations[activation_type](z_t, o_t);
+
+        // write to final output buffers
+        writeToBuffer(env, z_t, z_values, output_offset);
+        writeToBuffer(env, o_t, activatedOutput, output_offset);
+
+    }
+
+    Object output = Object::New(env);
+    output.Set("activatedOutput", activatedOutput);
+    output.Set("z_values", z_values);
+
+    return output;
+
+}
+
+Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    Float32Array layerInput_array = info[0].As<Napi::Float32Array>();
+    Float32Array layerOutput_array = info[1].As<Napi::Float32Array>();
+    Float32Array z_values = info[2].As<Napi::Float32Array>();
+    Float32Array delta = info[3].As<Napi::Float32Array>();
+    Float32Array weights_array = info[4].As<Napi::Float32Array>();
+    Float32Array weightGrads_array = info[5].As<Napi::Float32Array>();
+    Float32Array biasGrads_array = info[6].As<Napi::Float32Array>();
+    IntArray weightShape = Vectorize(info[7].As<Napi::Array>());
+    int seqLen = info[8].As<Napi::Number>().Int32Value();
+    String activation_type = info[9].As<Napi::String>().Utf8Value();
+    bool deltaAlreadyIncludesActivationDerivative = info[10].As<Napi::Boolean>().Value();
+
+
+    int featureSize = weightShape[0];
+    int units = weightShape[1];
+
+    ACTIVATION_MAP derivativeActivations = {
+        {"linear", DLINEAR},
+        {"relu", DRELU},
+        {"sigmoid", DSIGMOID},
+        {"tanh", DTANH}
+    };
+
+    // reusable buffers
+    Float32Array d_t = Float32Array::New(env, featureSize);
+    Float32Array d_partial = Float32Array::New(env, units);
+    Float32Array element_wise_res = Float32Array::New(env, units);
+
+    Float32Array finalDelta = Float32Array::New(env, featureSize * seqLen);
+
+    for (int t = 0; t < seqLen; t++) {
+        int o_offset = t * units;
+        int i_offset = t * featureSize;
+
+        // this is for running a derivative activation. DSoftmax needs 2 arrays which are the incoming delta layer's activated output
+        // these three buffers has the size of units
+        Float32Array input_delta = subarray(env, delta, o_offset, o_offset + units);
+        Float32Array zs = subarray(env, z_values, o_offset, o_offset + units);
+        Float32Array layerOutput = subarray(env, layerOutput_array, o_offset, o_offset + units);
+
+        // this is for calculating the gradients.
+        float* layerInput = subarray(env, layerInput_array, i_offset, i_offset + featureSize).Data();
+
+        if (!deltaAlreadyIncludesActivationDerivative) {
+            if (activation_type == "softmax") {
+                DSOFTMAX(layerOutput, input_delta, element_wise_res); // take the layer output and incoming delta, write output to element_wise_res
+            }
+            else {
+                derivativeActivations[activation_type](zs, d_partial); // get the derivative of zs
+                Element_Wise_Mul(d_partial.Data(), input_delta.Data(), element_wise_res, units); // perform element_wise_mul
+            }
+        }
+        else {
+            // the incoming delta already went through the activation derivative, so use it as-is
+            writeToBuffer(env, input_delta, element_wise_res, 0);
+        }
+
+        // perform transposeMatMul with `element_wise_res` and weights to get the projected delta (d_t)
+        TransposedMatmul(element_wise_res.Data(), weights_array.Data(), d_t, featureSize, units);
+
+        // after getting the `d_t`, accumulate gradients
+        AccumulateGradient(layerInput, d_t.Data(), weightGrads_array.Data(), biasGrads_array.Data(), featureSize, units);
+
+        // write `d_t` to `finalDelta` buffer
+        writeToBuffer(env, d_t, finalDelta, i_offset);
+    }
+
+    Object output = Object::New(env);
+    output.Set("delta", finalDelta);
+    output.Set("weightGrads", weightGrads_array);
+    output.Set("biasGrads", biasGrads_array);
+
+    return output;
+}
+
+Napi::Value positionalDenseForward_wrapper(const Napi::CallbackInfo& info) {
+    return positionalDenseForward_CPU(info);
+}
+
+Napi::Value positionalDenseBackward_wrapper(const Napi::CallbackInfo& info) {
+    return positionalDenseBackward_CPU(info);
+}
+
+void positional_dense(Napi::Env env, Napi::Object exports) {
+    exports.Set("positionalDenseForward", Napi::Function::New(env, positionalDenseForward_wrapper));
+    exports.Set("positionalDenseBackward", Napi::Function::New(env, positionalDenseBackward_wrapper));
+}

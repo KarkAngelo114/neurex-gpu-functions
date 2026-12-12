@@ -30,7 +30,8 @@
         "src/normalizers.cpp",
         "src/transConv.cpp",
         "src/attention.cpp",
-        "src/encoding.cpp"
+        "src/encoding.cpp",
+        "src/positionDense.cpp"
       ],
       "include_dirs": [
         "<!@(node -p \"require('node-addon-api').include\")",
