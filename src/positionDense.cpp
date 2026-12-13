@@ -65,13 +65,13 @@ static void Element_Wise_Mul(float* arr1, float* arr2, Napi::Float32Array& outpu
     }
 }
 
-static void AccumulateGradient(float* layerInput, float* d_t, float* weightGrads, float* biasGrads, int inputSize, int outputSize) {
-    // `d_t` is the projected delta of the current timestep. Weights and biases are shared across timesteps,
+static void AccumulateGradient(float* layerInput, float* deltaZ, float* weightGrads, float* biasGrads, int inputSize, int outputSize) {
+    // `deltaZ` is the activation delta of the current timestep. Weights and biases are shared across timesteps,
     // so every timestep accumulates into the same gradient buffers.
     
     #pragma omp parallel for
     for (int i = 0; i < outputSize; i++) {
-        biasGrads[i] += d_t[i];
+        biasGrads[i] += deltaZ[i];
     }
 
     for (int i = 0; i < inputSize; i++) {
@@ -80,7 +80,7 @@ static void AccumulateGradient(float* layerInput, float* d_t, float* weightGrads
 
         #pragma omp unroll partial(4)
         for (int j = 0; j < outputSize; j++) {
-            weightGrads[rowStart + j] += inputVal * d_t[j];
+            weightGrads[rowStart + j] += inputVal * deltaZ[j];
         }
     }
 }
@@ -204,11 +204,11 @@ Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
             writeToBuffer(env, input_delta, element_wise_res, 0);
         }
 
+        // the gradients use the activation delta (element_wise_res), not the projected delta below
+        AccumulateGradient(layerInput, element_wise_res.Data(), weightGrads_array.Data(), biasGrads_array.Data(), featureSize, units);
+
         // perform transposeMatMul with `element_wise_res` and weights to get the projected delta (d_t)
         TransposedMatmul(element_wise_res.Data(), weights_array.Data(), d_t, featureSize, units);
-
-        // after getting the `d_t`, accumulate gradients
-        AccumulateGradient(layerInput, d_t.Data(), weightGrads_array.Data(), biasGrads_array.Data(), featureSize, units);
 
         // write `d_t` to `finalDelta` buffer
         writeToBuffer(env, d_t, finalDelta, i_offset);
