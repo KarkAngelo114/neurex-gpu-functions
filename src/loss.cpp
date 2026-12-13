@@ -3,6 +3,7 @@
 #include <CL/cl.h>
 #include "globals/globals.h"
 #include "gpu/gpu_context.h"
+#include "functions/functions.h"
 #include <cmath>
 #include <vector>
 using IntArray = std::vector<int>;
@@ -199,7 +200,7 @@ Napi::Value SCCE_CPU(const Napi::CallbackInfo& info) {
     Napi::Float32Array X = info[0].As<Napi::Float32Array>(); // predictions array
     Napi::Int32Array Y = info[1].As<Napi::Int32Array>(); // indexes 
     float epsilon = info[2].As<Napi::Number>().FloatValue();
-    int ignore_index = info[3].As<Napi::Number>().Int32Value();
+    IntArray ignored_indexes = Vectorize(info[3].As<Napi::Array>());
 
     float loss = 0.0f;
     int validCount = 0;
@@ -207,7 +208,7 @@ Napi::Value SCCE_CPU(const Napi::CallbackInfo& info) {
     int* acts = Y.Data();
 
     for (int i = 0; i < Y.ElementLength(); i++) {
-        if (ignore_index >= 0 && acts[i] == ignore_index) continue;
+        if (includes(ignored_indexes, acts[i])) continue;
 
         float p = std::max(preds[acts[i]], epsilon);
         loss -= std::log(p);

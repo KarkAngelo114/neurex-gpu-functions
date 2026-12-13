@@ -2,6 +2,7 @@
 #include "functions.h"
 #include <cstring>
 #include <vector>
+#include <algorithm>
 
 using NapiArrayChunk = std::vector<Napi::Float32Array>;
 
@@ -85,4 +86,15 @@ void writeToBuffer(const Napi::Env env, const Napi::Float32Array& source_buffer,
     if (sourceLength > 0) {
         std::memmove(destination_buffer.Data() + offset, source_buffer.Data(), sourceLength * sizeof(float));
     }
+}
+
+/**
+ * Returns a boolean if a value is found in the array
+ * @param arr array containing of integers
+ * @param target an integer parameter
+ */
+bool includes(const std::vector<int>& arr, int target) {
+
+    return std::find(arr.begin(), arr.end(), target);
+
 }
