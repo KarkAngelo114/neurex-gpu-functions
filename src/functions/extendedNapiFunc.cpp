@@ -95,6 +95,6 @@ void writeToBuffer(const Napi::Env env, const Napi::Float32Array& source_buffer,
  */
 bool includes(const std::vector<int>& arr, int target) {
 
-    return std::find(arr.begin(), arr.end(), target);
+    return std::find(arr.begin(), arr.end(), target) != arr.end();
 
 }
