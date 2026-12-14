@@ -6,6 +6,10 @@
 #include <vector>
 #include "functions/functions.h"
 #include "globals/globals.h"
+#include "gpu/gpu_context.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
 using IntArray = std::vector<int>;
 using Float32Array = Napi::Float32Array;
 using String = std::string;
@@ -83,6 +87,119 @@ static void AccumulateGradient(float* layerInput, float* deltaZ, float* weightGr
             weightGrads[rowStart + j] += inputVal * deltaZ[j];
         }
     }
+}
+
+static void RunPositionDenseMatMul(cl_command_queue queue, cl_kernel matmul, cl_mem inputSequence, cl_mem inputStep, cl_mem weights, cl_mem biases, cl_mem zStep, int inputOffset, int featureSize, int units) {
+    clEnqueueCopyBuffer(queue, inputSequence, inputStep, sizeof(float) * inputOffset, 0, sizeof(float) * featureSize, 0, nullptr, nullptr);
+
+    clSetKernelArg(matmul, 0, sizeof(cl_mem), &inputStep);
+    clSetKernelArg(matmul, 1, sizeof(cl_mem), &weights);
+    clSetKernelArg(matmul, 2, sizeof(cl_mem), &biases);
+    clSetKernelArg(matmul, 3, sizeof(cl_mem), &zStep);
+    clSetKernelArg(matmul, 4, sizeof(int), &featureSize);
+    clSetKernelArg(matmul, 5, sizeof(int), &units);
+
+    size_t globalWorkSize = static_cast<size_t>(units);
+    clEnqueueNDRangeKernel(queue, matmul, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
+}
+
+static void ApplyPositionDenseActivation(cl_command_queue queue, cl_kernel activationKernel, const String& activationType, cl_mem zStep, cl_mem outputStep, int units) {
+    if (activationType == "softmax") {
+        std::vector<float> zValues(units);
+        clEnqueueReadBuffer(queue, zStep, CL_TRUE, 0, sizeof(float) * units, zValues.data(), 0, nullptr, nullptr);
+
+        float maxValue = zValues[0];
+        for (int i = 1; i < units; i++) {
+            maxValue = std::max(maxValue, zValues[i]);
+        }
+
+        float sum = 0.0f;
+        for (int i = 0; i < units; i++) {
+            sum += std::exp(zValues[i] - maxValue);
+        }
+
+        clSetKernelArg(activationKernel, 0, sizeof(cl_mem), &zStep);
+        clSetKernelArg(activationKernel, 1, sizeof(cl_mem), &outputStep);
+        clSetKernelArg(activationKernel, 2, sizeof(float), &maxValue);
+        clSetKernelArg(activationKernel, 3, sizeof(float), &sum);
+        clSetKernelArg(activationKernel, 4, sizeof(int), &units);
+    }
+    else {
+        clSetKernelArg(activationKernel, 0, sizeof(cl_mem), &zStep);
+        clSetKernelArg(activationKernel, 1, sizeof(cl_mem), &outputStep);
+        clSetKernelArg(activationKernel, 2, sizeof(int), &units);
+    }
+
+    size_t globalWorkSize = static_cast<size_t>(units);
+    clEnqueueNDRangeKernel(queue, activationKernel, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
+}
+
+static void CopyPositionDenseStepToSequence(cl_command_queue queue, cl_mem zStep, cl_mem outputStep, cl_mem zSequence, cl_mem outputSequence, int outputOffset, int units ) {
+    const size_t stepBytes = sizeof(float) * units;
+    const size_t sequenceOffset = sizeof(float) * outputOffset;
+    clEnqueueCopyBuffer(queue, zStep, zSequence, 0, sequenceOffset, stepBytes, 0, nullptr, nullptr);
+    clEnqueueCopyBuffer(queue, outputStep, outputSequence, 0, sequenceOffset, stepBytes, 0, nullptr, nullptr);
+}
+
+Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    Float32Array input_array = info[0].As<Napi::Float32Array>();
+    IntArray weightShape = Vectorize(info[3].As<Napi::Array>());
+    int seqLen = info[4].As<Napi::Number>().Int32Value();
+    String activation_type = info[5].As<Napi::String>().Utf8Value();
+    String modelID = info[6].As<Napi::String>().Utf8Value();
+    String layerID = info[7].As<Napi::String>().Utf8Value();
+
+    auto& gpu = GpuContext::instance();
+    cl_command_queue queue = gpu.queue();
+    cl_kernel activationKernel = gpu.kernel(activation_type+"_op");
+    cl_kernel matmul = gpu.kernel("matmul");
+
+    size_t inputElementCount = input_array.ElementLength();
+
+    int inputSize = static_cast<int>(inputElementCount);
+    int featureSize = weightShape[0];
+    int units = weightShape[1];
+    int finalOutputSize = units * seqLen;
+
+
+    Float32Array z_values = getOrCreateBuffer(env, modelID, layerID+"_positional_dense_z_values", finalOutputSize);
+    Float32Array activated_output = getOrCreateBuffer(env, modelID, layerID+"_positional_dense_activated_output", finalOutputSize);
+
+    cl_mem input_vector = gpu.getOrCreate_Input(modelID, layerID, static_cast<size_t>(inputSize));
+    clEnqueueWriteBuffer(queue, input_vector, CL_FALSE, 0, sizeof(float) * inputSize, input_array.Data(), 0, nullptr, nullptr);
+    cl_mem weights = gpu.getWeights(modelID, layerID);
+    cl_mem biases = gpu.getBiases(modelID, layerID);
+    cl_mem all_z_values = gpu.getOrCreate_Z(modelID, layerID, static_cast<size_t>(finalOutputSize));
+    cl_mem all_activated_output = gpu.getOrCreate_ActivationOutput(modelID, layerID, static_cast<size_t>(finalOutputSize));
+
+    // resuable buffers
+    cl_mem z_t = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_Z_t", static_cast<size_t>(units));
+    cl_mem o_t = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_o_t", static_cast<size_t>(units));
+    cl_mem input_t = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_input_t", static_cast<size_t>(featureSize));
+
+    for (int t = 0; t < seqLen; t++) {
+        const int inputOffset = t * featureSize;
+        const int outputOffset = t * units;
+
+        // run matmul to get `z_t`
+        RunPositionDenseMatMul(queue, matmul, input_vector, input_t, weights, biases, z_t, inputOffset, featureSize, units);
+
+        // run activation to get `o_t`
+        ApplyPositionDenseActivation(queue, activationKernel, activation_type, z_t, o_t, units);
+
+        // write `z_t` and `o_t` unto `all_z_values` and `all_activated_output`
+        CopyPositionDenseStepToSequence(queue, z_t, o_t, all_z_values, all_activated_output, outputOffset, units);
+    }
+
+    clEnqueueReadBuffer(queue, all_z_values, CL_FALSE, 0, sizeof(float) * finalOutputSize, z_values.Data(), 0, nullptr, nullptr);
+    clEnqueueReadBuffer(queue, all_activated_output, CL_TRUE, 0, sizeof(float) * finalOutputSize, activated_output.Data(), 0, nullptr, nullptr);
+
+    Object output = Object::New(env);
+    output.Set("activatedOutput", activated_output);
+    output.Set("z_values", z_values);
+    return output;
 }
 
 Napi::Value positionalDenseForward_CPU(const Napi::CallbackInfo& info) {
@@ -223,6 +340,7 @@ Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value positionalDenseForward_wrapper(const Napi::CallbackInfo& info) {
+    if (getComputeBackendType() == "opencl") return PositionDenseForward_GPU(info);
     return positionalDenseForward_CPU(info);
 }
 
