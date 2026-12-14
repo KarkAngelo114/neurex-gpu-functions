@@ -141,6 +141,84 @@ static void CopyPositionDenseStepToSequence(cl_command_queue queue, cl_mem zStep
     clEnqueueCopyBuffer(queue, outputStep, outputSequence, 0, sequenceOffset, stepBytes, 0, nullptr, nullptr);
 }
 
+/** Copies one timestep of `length` floats from a sequence buffer at `offset` into a step buffer. */
+static void CopyPositionDenseStep(cl_command_queue queue, cl_mem sequence, cl_mem step, int offset, int length) {
+    clEnqueueCopyBuffer(queue, sequence, step, sizeof(float) * offset, 0, sizeof(float) * length, 0, nullptr, nullptr);
+}
+
+/** Copies one timestep of `length` floats from a step buffer into a sequence buffer at `offset`. */
+static void WritePositionDenseStep(cl_command_queue queue, cl_mem step, cl_mem sequence, int offset, int length) {
+    clEnqueueCopyBuffer(queue, step, sequence, 0, sizeof(float) * offset, sizeof(float) * length, 0, nullptr, nullptr);
+}
+
+/**
+ * Computes the activation delta of one timestep (incoming delta passed through the activation derivative).
+ * softmax couples all units, so its dot product is reduced on the host and passed in.
+ * Every other activation runs its derivative kernel first, then an element-wise multiply with the incoming delta.
+ */
+static void ApplyPositionDenseActivationDelta( cl_command_queue queue, cl_kernel derivativeKernel, cl_kernel elementWiseKernel, cl_kernel softmaxDerivativeKernel, const String& activationType, cl_mem zStep, cl_mem outputStep, cl_mem incomingDeltaStep, cl_mem derivativeStep, cl_mem activationDeltaStep, float softmaxDotProduct, int units) {
+    size_t globalWorkSize = static_cast<size_t>(units);
+
+    if (activationType == "softmax") {
+        clSetKernelArg(softmaxDerivativeKernel, 0, sizeof(cl_mem), &outputStep); // activated output = probabilities
+        clSetKernelArg(softmaxDerivativeKernel, 1, sizeof(cl_mem), &incomingDeltaStep);
+        clSetKernelArg(softmaxDerivativeKernel, 2, sizeof(cl_mem), &activationDeltaStep);
+        clSetKernelArg(softmaxDerivativeKernel, 3, sizeof(float), &softmaxDotProduct);
+        clSetKernelArg(softmaxDerivativeKernel, 4, sizeof(int), &units);
+
+        clEnqueueNDRangeKernel(queue, softmaxDerivativeKernel, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
+        return;
+    }
+
+    // element-wise derivative of the pre-activation values
+    clSetKernelArg(derivativeKernel, 0, sizeof(cl_mem), &zStep);
+    clSetKernelArg(derivativeKernel, 1, sizeof(cl_mem), &derivativeStep);
+    clSetKernelArg(derivativeKernel, 2, sizeof(int), &units);
+
+    clEnqueueNDRangeKernel(queue, derivativeKernel, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
+
+    // chain rule: derivative * incoming delta
+    clSetKernelArg(elementWiseKernel, 0, sizeof(cl_mem), &derivativeStep);
+    clSetKernelArg(elementWiseKernel, 1, sizeof(cl_mem), &incomingDeltaStep);
+    clSetKernelArg(elementWiseKernel, 2, sizeof(cl_mem), &activationDeltaStep);
+    clSetKernelArg(elementWiseKernel, 3, sizeof(int), &units);
+
+    clEnqueueNDRangeKernel(queue, elementWiseKernel, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
+}
+
+/** Adds one timestep's weight and bias gradients into the layer's shared gradient buffers. */
+static void AccumulatePositionDenseGradients(cl_command_queue queue, cl_kernel gradientKernel, cl_mem inputStep, cl_mem activationDeltaStep, cl_mem weightGrads, cl_mem biasGrads, int featureSize, int units) {
+    clSetKernelArg(gradientKernel, 0, sizeof(cl_mem), &inputStep);
+    clSetKernelArg(gradientKernel, 1, sizeof(cl_mem), &activationDeltaStep);
+    clSetKernelArg(gradientKernel, 2, sizeof(cl_mem), &weightGrads);
+    clSetKernelArg(gradientKernel, 3, sizeof(cl_mem), &biasGrads);
+    clSetKernelArg(gradientKernel, 4, sizeof(int), &featureSize);
+    clSetKernelArg(gradientKernel, 5, sizeof(int), &units);
+
+    size_t matrixSize[2] = {
+        static_cast<size_t>(featureSize),
+        static_cast<size_t>(units),
+    };
+
+    clEnqueueNDRangeKernel(queue, gradientKernel, 2, nullptr, matrixSize, nullptr, 0, nullptr, nullptr);
+}
+
+/** Projects one timestep's activation delta through the weights and stores it in the final delta sequence. */
+static void ProjectPositionDenseDelta(cl_command_queue queue, cl_kernel deltaMatmulKernel, cl_mem activationDeltaStep, cl_mem weights, cl_mem projectedDeltaStep, cl_mem finalDelta, int inputOffset, int featureSize, int units) {
+    clSetKernelArg(deltaMatmulKernel, 0, sizeof(cl_mem), &activationDeltaStep);
+    clSetKernelArg(deltaMatmulKernel, 1, sizeof(cl_mem), &weights);
+    clSetKernelArg(deltaMatmulKernel, 2, sizeof(cl_mem), &projectedDeltaStep);
+    clSetKernelArg(deltaMatmulKernel, 3, sizeof(int), &featureSize);
+    clSetKernelArg(deltaMatmulKernel, 4, sizeof(int), &units);
+
+    size_t globalWorkSize = static_cast<size_t>(featureSize);
+    clEnqueueNDRangeKernel(queue, deltaMatmulKernel, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
+
+    // delta_matmul writes from index 0, so move the timestep to its place in the sequence
+    WritePositionDenseStep(queue, projectedDeltaStep, finalDelta, inputOffset, featureSize);
+}
+
+
 Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
@@ -261,6 +339,109 @@ Napi::Value positionalDenseForward_CPU(const Napi::CallbackInfo& info) {
 
 }
 
+Napi::Value PositionDenseBackward_GPU(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    // info[0] (layer input) and info[2] (z_values) are cached on the GPU by the forward pass
+    Float32Array layerOutput_array = info[1].As<Napi::Float32Array>();
+    Float32Array delta = info[3].As<Napi::Float32Array>();
+    Float32Array weightGrads_array = info[5].As<Napi::Float32Array>();
+    Float32Array biasGrads_array = info[6].As<Napi::Float32Array>();
+    IntArray weightShape = Vectorize(info[7].As<Napi::Array>());
+    int seqLen = info[8].As<Napi::Number>().Int32Value();
+    String activation_type = info[9].As<Napi::String>().Utf8Value();
+    bool deltaAlreadyIncludesActivationDerivative = info[10].As<Napi::Boolean>().Value();
+    String modelID = info[11].As<Napi::String>().Utf8Value();
+    String layerID = info[12].As<Napi::String>().Utf8Value();
+
+    int featureSize = weightShape[0];
+    int units = weightShape[1];
+    int finalDeltaSize = featureSize * seqLen;
+    int sequenceStateSize = units * seqLen;
+
+    auto& gpu = GpuContext::instance();
+    cl_command_queue queue = gpu.queue();
+    cl_kernel deltaMatmulKernel = gpu.kernel("delta_matmul");
+    cl_kernel derivativeKernel = gpu.kernel("d" + activation_type);
+    cl_kernel softmaxDerivativeKernel = gpu.kernel("dsoftmax");
+    cl_kernel elementWiseKernel = gpu.kernel("element_wise_mul");
+    cl_kernel gradientKernel = gpu.kernel("accumulateWeightsAndBiasGradsDense");
+
+    // values cached by the forward pass, so nothing is uploaded again
+    cl_mem inputSequence = gpu.getInput(modelID, layerID);
+    cl_mem zSequence = gpu.getZ(modelID, layerID);
+    cl_mem outputSequence = gpu.getActivationOutput(modelID, layerID);
+    cl_mem weights = gpu.getWeights(modelID, layerID);
+
+    // reusable per-timestep buffers. `_Z_t`, `_o_t` and `_input_t` are the same buffers the forward pass uses.
+    cl_mem zStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_Z_t", static_cast<size_t>(units));
+    cl_mem oStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_o_t", static_cast<size_t>(units));
+    cl_mem inputStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_input_t", static_cast<size_t>(featureSize));
+    cl_mem incomingDeltaStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_positional_dense_delta_in_t", static_cast<size_t>(units));
+    cl_mem derivativeStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_positional_dense_derivative_t", static_cast<size_t>(units));
+    cl_mem activationDeltaStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_positional_dense_activation_delta_t", static_cast<size_t>(units));
+    cl_mem projectedDeltaStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_positional_dense_projected_delta_t", static_cast<size_t>(featureSize));
+
+    // reusable sequence-sized buffers, keyed the same way the optimizer reads the gradients
+    cl_mem incomingDelta = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_positional_dense_incoming_delta", static_cast<size_t>(sequenceStateSize));
+    cl_mem finalDeltaBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_positional_dense_final_delta", static_cast<size_t>(finalDeltaSize));
+    cl_mem weightGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_weight_grads", weightGrads_array.ElementLength());
+    cl_mem biasGrads = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_bias_grads", biasGrads_array.ElementLength());
+
+    Napi::Float32Array finalDelta = getOrCreateBuffer(env, modelID, layerID + "_positional_dense_backward_delta", finalDeltaSize);
+
+    // upload the incoming delta once, then read one timestep at a time
+    clEnqueueWriteBuffer(queue, incomingDelta, CL_FALSE, 0, sizeof(float) * sequenceStateSize, delta.Data(), 0, nullptr, nullptr);
+
+    const float* probabilities = layerOutput_array.Data();
+    const float* incomingDeltas = delta.Data();
+
+    for (int t = 0; t < seqLen; t++) {
+        const int inputOffset = t * featureSize;
+        const int outputOffset = t * units;
+
+        CopyPositionDenseStep(queue, incomingDelta, incomingDeltaStep, outputOffset, units);
+        CopyPositionDenseStep(queue, inputSequence, inputStep, inputOffset, featureSize);
+
+        if (deltaAlreadyIncludesActivationDerivative) {
+            // the incoming delta is already the activation delta, so use it as-is
+            clEnqueueCopyBuffer(queue, incomingDeltaStep, activationDeltaStep, 0, 0, sizeof(float) * units, 0, nullptr, nullptr);
+        } else if (activation_type == "softmax") {
+            // softmax couples all units, so its dot product is reduced on the host
+            const float* timestepProbabilities = probabilities + outputOffset;
+            const float* timestepDelta = incomingDeltas + outputOffset;
+
+            float dotProduct = 0.0f;
+            for (int j = 0; j < units; j++) {
+                dotProduct += timestepProbabilities[j] * timestepDelta[j];
+            }
+
+            CopyPositionDenseStep(queue, outputSequence, oStep, outputOffset, units);
+
+            ApplyPositionDenseActivationDelta(queue, derivativeKernel, elementWiseKernel, softmaxDerivativeKernel, activation_type, zStep, oStep, incomingDeltaStep, derivativeStep, activationDeltaStep, dotProduct, units);
+        } else {
+            CopyPositionDenseStep(queue, zSequence, zStep, outputOffset, units);
+
+            ApplyPositionDenseActivationDelta(queue, derivativeKernel, elementWiseKernel, softmaxDerivativeKernel, activation_type, zStep, oStep, incomingDeltaStep, derivativeStep, activationDeltaStep, 0.0f, units);
+        }
+
+        // weight and bias gradients use the layer input and the activation delta of this timestep
+        AccumulatePositionDenseGradients(queue, gradientKernel, inputStep, activationDeltaStep, weightGrads, biasGrads, featureSize, units);
+
+        // delta sent down to the previous layer
+        ProjectPositionDenseDelta(queue, deltaMatmulKernel, activationDeltaStep, weights, projectedDeltaStep, finalDeltaBuffer, inputOffset, featureSize, units);
+    }
+
+    clEnqueueReadBuffer(queue, finalDeltaBuffer, CL_TRUE, 0, sizeof(float) * finalDeltaSize, finalDelta.Data(), 0, nullptr, nullptr);
+
+    Object output = Object::New(env);
+    output.Set("delta", finalDelta);
+    output.Set("weightGrads", weightGrads_array);
+    output.Set("biasGrads", biasGrads_array);
+
+    return output;
+}
+
 Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
@@ -345,6 +526,7 @@ Napi::Value positionalDenseForward_wrapper(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value positionalDenseBackward_wrapper(const Napi::CallbackInfo& info) {
+    if (getComputeBackendType() == "opencl") return PositionDenseBackward_GPU(info);
     return positionalDenseBackward_CPU(info);
 }
 
