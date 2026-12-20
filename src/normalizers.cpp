@@ -45,7 +45,7 @@ Napi::Value GradientClipping_GPU(const Napi::CallbackInfo& info) {
     }
 
     if (useBias) {
-        int biasGrads_size = biasGrads_size.ElementLength();
+        int biasGrads_size = biasGrads_array.ElementLength();
         float* biasGrads = biasGrads_array.Data();
         float biasGrads_norm = 0.0f;
 
