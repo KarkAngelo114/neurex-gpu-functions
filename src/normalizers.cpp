@@ -40,7 +40,7 @@ Napi::Value GradientClipping_GPU(const Napi::CallbackInfo& info) {
         clSetKernelArg(kernel, 1, sizeof(float), &scalingVal);
         clSetKernelArg(kernel, 2, sizeof(int), &weightGrads_size);
 
-        size_t globalSize = (size_t)size;
+        size_t globalSize = (size_t)weightGrads_size;
         clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr);
     }
 
@@ -65,7 +65,7 @@ Napi::Value GradientClipping_GPU(const Napi::CallbackInfo& info) {
             clSetKernelArg(kernel, 1, sizeof(float), &scalingVal);
             clSetKernelArg(kernel, 2, sizeof(int), &biasGrads_size);
 
-            size_t globalSize = (size_t)size;
+            size_t globalSize = (size_t)biasGrads_size;
             clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr);
         }
     }
