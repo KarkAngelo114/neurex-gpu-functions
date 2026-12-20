@@ -128,6 +128,7 @@ Napi::Value RecurrentForward_GPU(const Napi::CallbackInfo& info) {
     size_t unitsWorkSize = static_cast<size_t>(units);
 
     // the sequence is walked one timestep at a time since h_t depends on h_{t-1}
+    #pragma omp parallel for
     for (int t = 0; t < seqLen; t++) {
         int inputOffset = t * featureSize;
         int timestepOffset = t * units;
@@ -416,6 +417,7 @@ Napi::Value RecurrentBackward_GPU(const Napi::CallbackInfo& info) {
     std::vector<float> hostDeltaVector(units);
 
     // backpropagation through time, newest timestep first
+    #pragma omp parallel for
     for (int t = seqLen - 1; t >= 0; t--) {
         int timestepOffset = t * units;
         bool hasDirectDelta = returnSequence || t == seqLen - 1;

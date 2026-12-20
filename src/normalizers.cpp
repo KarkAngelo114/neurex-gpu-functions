@@ -5,77 +5,133 @@
 #include <CL/cl.h>
 #include <cmath>
 
-
 Napi::Value GradientClipping_GPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
-    Napi::Float32Array inputGrads = info[0].As<Napi::Float32Array>();
-    float threshold = info[1].As<Napi::Number>().FloatValue();
-    int size = inputGrads.ElementLength();
+    Napi::Float32Array weightGrads_array = info[0].As<Napi::Float32Array>();
+    Napi::Float32Array biasGrads_array = info[1].As<Napi::Float32Array>();
+    float threshold = info[2].As<Napi::Number>().FloatValue();
+    bool useBias = info[3].As<Napi::Boolean>().Value();
+    std::string modelID = info[4].As<Napi::String>().Utf8Value();
+    std::string layerID = info[5].As<Napi::String>().Utf8Value();
 
-    float* grads = inputGrads.Data();
+    int weightGrads_size = weightGrads_array.ElementLength();
+    float* weightGrads = weightGrads_array.Data();
+    float weightGrads_norm = 0.0f;
 
-    float norm = 0.0f;
-
-    for (int i = 0; i < size; i++) {
-        norm += grads[i] * grads[i];
+    #pragma omp unroll partial(4)
+    for (int i = 0; i < weightGrads_size; i++) {
+        weightGrads_norm += weightGrads[i] * weightGrads[i];
     }
 
-    norm = std::sqrt(norm);
+    weightGrads_norm = std::sqrt(weightGrads_norm);
 
-    if (norm > threshold) {
-        float scalingVal = threshold / norm;
+    auto& gpu = GpuContext::instance();
+    cl_command_queue queue = gpu.queue();
+    cl_context context = gpu.context();
+    cl_kernel kernel = gpu.kernel("gradientClipping");
 
-        auto& gpu = GpuContext::instance();
-        cl_command_queue queue = gpu.queue();
-        cl_context context = gpu.context();
-        cl_kernel kernel = gpu.kernel("gradientClipping");
+    if (weightGrads_norm > threshold) {
+        float scalingVal = threshold / weightGrads_norm;
 
-        cl_mem input = clCreateBuffer(context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(float) * size, inputGrads.Data(), nullptr);
+        cl_mem input =  gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_weight_grads", static_cast<size_t>(weightGrads_size));
         
         clSetKernelArg(kernel, 0, sizeof(cl_mem), &input);
         clSetKernelArg(kernel, 1, sizeof(float), &scalingVal);
-        clSetKernelArg(kernel, 2, sizeof(int), &size);
+        clSetKernelArg(kernel, 2, sizeof(int), &weightGrads_size);
 
         size_t globalSize = (size_t)size;
         clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr);
-        clEnqueueReadBuffer(queue, input, CL_FALSE, 0, sizeof(int)* size, inputGrads.Data(), 0, nullptr, nullptr);
-        clReleaseMemObject(input);
-
-        return inputGrads;
     }
 
-    return inputGrads;
+    if (useBias) {
+        int biasGrads_size = biasGrads_size.ElementLength();
+        float* biasGrads = biasGrads_array.Data();
+        float biasGrads_norm = 0.0f;
 
+        #pragma omp unroll partial(4)
+        for (int i = 0; i < biasGrads_size; i++) {
+            biasGrads_norm += biasGrads[i] * biasGrads[i];
+        }
+
+        biasGrads_norm = std::sqrt(biasGrads_norm);
+
+        if (biasGrads_norm > threshold) {
+            float scalingVal = threshold / biasGrads_norm;
+
+            cl_mem input =  gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_bias_grads", static_cast<size_t>(biasGrads_size));
+            
+            clSetKernelArg(kernel, 0, sizeof(cl_mem), &input);
+            clSetKernelArg(kernel, 1, sizeof(float), &scalingVal);
+            clSetKernelArg(kernel, 2, sizeof(int), &biasGrads_size);
+
+            size_t globalSize = (size_t)size;
+            clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr);
+        }
+    }
+
+    Napi::Object output = Napi::Object::New(env);
+    output.Set("weightGrads", weightGrads_array);
+    output.Set("biasGrads", biasGrads_array);
+
+    return output;
 }
 
 Napi::Value GradientClipping_CPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
-    Napi::Float32Array inputGrads = info[0].As<Napi::Float32Array>();
-    float threshold = info[1].As<Napi::Number>().FloatValue();
-    int size = inputGrads.ElementLength();
+    Napi::Float32Array weightGrads_array = info[0].As<Napi::Float32Array>();
+    Napi::Float32Array biasGrads_array = info[1].As<Napi::Float32Array>();
+    float threshold = info[2].As<Napi::Number>().FloatValue();
+    bool useBias = info[3].As<Napi::Boolean>().Value();
 
-    float* grads = inputGrads.Data();
+    int weightGrads_size = weightGrads_array.ElementLength();
+    float* weightGrads = weightGrads_array.Data();
+    float weightGrads_norm = 0.0f;
 
-    float norm = 0.0f;
-
-    for (int i = 0; i < size; i++) {
-        norm += grads[i] * grads[i];
+    #pragma omp unroll partial(4)
+    for (int i = 0; i < weightGrads_size; i++) {
+        weightGrads_norm += weightGrads[i] * weightGrads[i];
     }
 
-    norm = std::sqrt(norm);
+    weightGrads_norm = std::sqrt(weightGrads_norm);
 
-    if (norm > threshold) {
-        float scalingVal = threshold / norm;
+    if (weightGrads_norm > threshold) {
+        float scalingVal = threshold / weightGrads_norm;
 
-        
-        for (int i = 0; i < size; i++) {
-            grads[i] *= scalingVal;
+        #pragma omp unroll partial(4)
+        for (int i = 0; i < weightGrads_size; i++) {
+            weightGrads[i] *= scalingVal;
         }
     }
 
-    return inputGrads;
+    if (useBias) {
+        int biasGrads_size = biasGrads_array.ElementLength();
+        float* biasGrads = biasGrads_array.Data();
+        float biasGrads_norm = 0.0f;
+
+        #pragma omp unroll partial(4)
+        for (int i = 0; i < biasGrads_size; i++) {
+            biasGrads_norm += biasGrads[i] * biasGrads[i];
+        }
+
+        biasGrads_norm = std::sqrt(biasGrads_norm);
+
+        if (biasGrads_norm > threshold) {
+            float scalingVal = threshold / biasGrads_norm;
+
+            #pragma omp unroll partial(4)
+            for (int i = 0; i < biasGrads_size; i++) {
+                biasGrads[i] *= scalingVal;
+            }
+        }
+    }
+
+    Napi::Object output = Napi::Object::New(env);
+    output.Set("weightGrads", weightGrads_array);
+    output.Set("biasGrads", biasGrads_array);
+
+    return output;
 }
 
 Napi::Value LayerNorm_GPU(const Napi::CallbackInfo& info) {

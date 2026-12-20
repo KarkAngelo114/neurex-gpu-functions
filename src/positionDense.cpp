@@ -257,6 +257,7 @@ Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
     cl_mem o_t = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_o_t", static_cast<size_t>(units));
     cl_mem input_t = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_input_t", static_cast<size_t>(featureSize));
 
+    #pragma omp parallel for
     for (int t = 0; t < seqLen; t++) {
         const int inputOffset = t * featureSize;
         const int outputOffset = t * units;
@@ -313,6 +314,7 @@ Napi::Value positionalDenseForward_CPU(const Napi::CallbackInfo& info) {
     Float32Array z_values = Float32Array::New(env, seqLen * units);
 
     // positional dense process input feature per timestep unlike classic dense that takes the whole input vector and projects them to weight matrix
+    #pragma omp parallel for
     for (int t = 0; t < seqLen; t++) {
         int start_offset = t * featureSize;
         int output_offset = t * units;
@@ -396,6 +398,7 @@ Napi::Value PositionDenseBackward_GPU(const Napi::CallbackInfo& info) {
     const float* probabilities = layerOutput_array.Data();
     const float* incomingDeltas = delta.Data();
 
+    #pragma omp parallel for
     for (int t = 0; t < seqLen; t++) {
         const int inputOffset = t * featureSize;
         const int outputOffset = t * units;
@@ -475,6 +478,7 @@ Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
 
     Float32Array finalDelta = Float32Array::New(env, featureSize * seqLen);
 
+    #pragma omp parallel for
     for (int t = 0; t < seqLen; t++) {
         int o_offset = t * units;
         int i_offset = t * featureSize;
