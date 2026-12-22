@@ -21,13 +21,12 @@ void MatMul(float* x, float* w, float* b, float* outputBufferSource, int inputSi
 
 void TransposedMatMul(float* x, float* w, float* outputBufferSource, int inputSize, int outputSize) {
 
-    #pragma omp parrallel for
     for (int i = 0; i < inputSize; i++) {
         float sum = 0.0f;
-        size_t offset = i * outputSize;
+        int offset = i * outputSize;
 
         #pragma omp unroll partial(4)        
-        for (size_t j = 0; j < outputSize; j++) {
+        for (int j = 0; j < outputSize; j++) {
             sum += w[offset + j] * x[j];
         }
 
