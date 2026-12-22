@@ -2,6 +2,8 @@
 #include <omp.h>
 #include <string>
 #include <vector>
+#include <cmath>
+#include <algorithm>
 #include "math-modules/exports.h"
 #include "global_activations/global_activations.h"
 
