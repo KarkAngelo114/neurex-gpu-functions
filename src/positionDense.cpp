@@ -7,6 +7,7 @@
 #include "functions/functions.h"
 #include "globals/globals.h"
 #include "gpu/gpu_context.h"
+#include "math-modules/exports.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -23,50 +24,6 @@ static IntArray Vectorize(const Napi::Array& arr) {
         VectorArray.push_back(arr.Get(i).As<Napi::Number>().Int32Value());
     }
     return VectorArray;
-}
-
-static void MatMul(float* input, float* weights, float* biases, Napi::Float32Array& outputBufferSource, int inputSize, int outputSize) {
-    float* output = outputBufferSource.Data();
-
-    #pragma omp unroll partial(4)
-    for (int i = 0; i < outputSize; i++) {
-        output[i] = biases[i];
-    }
-
-    for (int i = 0; i < inputSize; i++) {
-        const float v = input[i];
-        const int offset = i * outputSize;
-
-        #pragma omp unroll partial(4)
-        for (int j = 0; j < outputSize; j++) {
-            output[j] += v * weights[offset + j];
-        }
-    }
-}
-
-static void TransposedMatmul(float* input, float* weights, Napi::Float32Array& outputBufferSource, int inputSize, int outputSize) {
-    float* output = outputBufferSource.Data();
-
-    for (int i = 0; i < inputSize; i++) {
-        float sum = 0.0f;
-        size_t offset = i * outputSize;
-
-        #pragma omp unroll partial(4)        
-        for (size_t j = 0; j < outputSize; j++) {
-            sum += weights[offset + j] * input[j];
-        }
-
-        output[i] = sum;
-    }
-}
-
-static void Element_Wise_Mul(float* arr1, float* arr2, Napi::Float32Array& outputBufferSource, int size) {
-    float* output = outputBufferSource.Data();
-
-    #pragma omp unroll partial(4)
-    for (int i = 0; i < size; i++) {
-        output[i] = arr1[i] * arr2[i];
-    }
 }
 
 static void AccumulateGradient(float* layerInput, float* deltaZ, float* weightGrads, float* biasGrads, int inputSize, int outputSize) {
@@ -218,7 +175,6 @@ static void ProjectPositionDenseDelta(cl_command_queue queue, cl_kernel deltaMat
     WritePositionDenseStep(queue, projectedDeltaStep, finalDelta, inputOffset, featureSize);
 }
 
-
 Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
@@ -322,7 +278,7 @@ Napi::Value positionalDenseForward_CPU(const Napi::CallbackInfo& info) {
         float* input = subarray(env, input_array, start_offset, start_offset + featureSize).Data();
 
         // perform a matmul to input feature per timestep
-        MatMul(input, weights, biases, z_t, featureSize, units);
+        MatMul(input, weights, biases, z_t.Data(), featureSize, units);
 
         // run activation output
         activations[activation_type](z_t, o_t);
@@ -498,7 +454,7 @@ Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
             }
             else {
                 derivativeActivations[activation_type](zs, d_partial); // get the derivative of zs
-                Element_Wise_Mul(d_partial.Data(), input_delta.Data(), element_wise_res, units); // perform element_wise_mul
+                ElementWiseMul(d_partial.Data(), input_delta.Data(), element_wise_res.Data(), units); // perform element_wise_mul
             }
         }
         else {
@@ -510,7 +466,7 @@ Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
         AccumulateGradient(layerInput, element_wise_res.Data(), weightGrads_array.Data(), biasGrads_array.Data(), featureSize, units);
 
         // perform transposeMatMul with `element_wise_res` and weights to get the projected delta (d_t)
-        TransposedMatmul(element_wise_res.Data(), weights_array.Data(), d_t, featureSize, units);
+        TransposedMatMul(element_wise_res.Data(), weights_array.Data(), d_t.Data(), featureSize, units);
 
         // write `d_t` to `finalDelta` buffer
         writeToBuffer(env, d_t, finalDelta, i_offset);

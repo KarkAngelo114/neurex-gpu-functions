@@ -1,279 +1,338 @@
-inline float mha_project(__global const float* input, __global const float* weights,__global const float* biases, int token, int embedDim, int outputIndex) {
-	float value = biases[outputIndex];
-	for (int i = 0; i < embedDim; ++i) {
-        value += input[token * embedDim + i] * weights[i * embedDim + outputIndex];
-    }
-		
-	return value;
-}
-
-inline float mha_q(
-    __global const float* input, 
+/**
+ * One linear projection of the attention layer.
+ * `weights` and `biases` hold the packed [Q, K, V, O] blocks, so `block` picks the projection:
+ *   0 = Q, 1 = K, 2 = V, 3 = O.
+ * output[token][column] = bias[column] + sum_i input[token][i] * weights[i][column]
+ */
+__kernel void attention_project(
+    __global const float* input,
     __global const float* weights,
-    __global const float* biases, int token, int embedDim, int index
-) {
-	return mha_project(input, weights, biases, token, embedDim, index);
+    __global const float* biases,
+    __global float* output,
+    const int block,
+    const int embedDim,
+    const int seqLen)
+{
+    int token = get_global_id(0);
+    int column = get_global_id(1);
+    if (token >= seqLen || column >= embedDim) return;
+
+    int weightOffset = block * embedDim * embedDim;
+    int biasOffset = block * embedDim;
+
+    float value = biases[biasOffset + column];
+    for (int i = 0; i < embedDim; ++i) {
+        value += input[token * embedDim + i] * weights[weightOffset + i * embedDim + column];
+    }
+    output[token * embedDim + column] = value;
 }
 
-inline float mha_score(
-    __global const float* input, 
-    __global const float* qWeights,
-	__global const float* kWeights, 
-    __global const float* qBiases,
-    __global const float* kBiases, 
-    int query, 
-    int key, 
-    int head,
-	int embedDim, int headDim, float scale
-) {
-	float value = 0.0f;
+/**
+ * Raw attention scores for every head:
+ *   scores[head][query][key] = sum_d Q[query][head*headDim + d] * K[key][head*headDim + d]
+ */
+__kernel void attention_scores(
+    __global const float* q,
+    __global const float* k,
+    __global float* scores,
+    const int embedDim,
+    const int seqLen,
+    const int headDim)
+{
+    int query = get_global_id(0);
+    int key = get_global_id(1);
+    int head = get_global_id(2);
+    if (query >= seqLen || key >= seqLen) return;
 
-	for (int d = 0; d < headDim; ++d) {
-        value += mha_q(input, qWeights, qBiases, query, embedDim, head * headDim + d) * mha_q(input, kWeights, kBiases, key, embedDim, head * headDim + d);
+    int headOffset = head * headDim;
+    float value = 0.0f;
+    for (int d = 0; d < headDim; ++d) {
+        value += q[query * embedDim + headOffset + d] * k[key * embedDim + headOffset + d];
     }
-		
-	return value * scale;
+    scores[(head * seqLen + query) * seqLen + key] = value;
 }
 
-inline float mha_softmax(
-    __global const float* input, 
-    __global const float* qWeights,
-	__global const float* kWeights, 
-    __global const float* qBiases,
-	__global const float* kBiases, 
-    int query, 
-    int key, 
-    int head,
-    int embedDim, int seqLen, int headDim, float scale, int causal
-) {
+/**
+ * Causal mask, scale by dkRoot and row-wise softmax for every head.
+ * Each work item handles one [query] row, matching Softmax() in the JS implementation.
+ */
+__kernel void attention_softmax(
+    __global const float* rawScores,
+    __global float* softmaxScores,
+    const int seqLen,
+    const int numHeads,
+    const float dkRoot,
+    const int causal)
+{
+    int row = get_global_id(0); // head * seqLen + query
+    if (row >= numHeads * seqLen) return;
 
-	if (causal && key > query) return 0.0f;
-	float maximum = -3.402823e+38f;
-	for (int candidate = 0; candidate < seqLen; ++candidate) {
-        if (!(causal && candidate > query)) {
-            maximum = fmax(maximum, mha_score(input, qWeights, kWeights, qBiases, kBiases, query, candidate, head, embedDim, headDim, scale));
-        }
+    int query = row % seqLen;
+    int rowOffset = row * seqLen;
+
+    float maxValue = -3.402823e+38f;
+    for (int key = 0; key < seqLen; ++key) {
+        float value = rawScores[rowOffset + key];
+        if (causal && key > query) value = -1e9f;
+        maxValue = fmax(maxValue, value / dkRoot);
     }
-		
-	float denominator = 0.0f;
-	for (int candidate = 0; candidate < seqLen; ++candidate) {
-        if (!(causal && candidate > query)) {
-            denominator += exp(mha_score(input, qWeights, kWeights, qBiases, kBiases, query, candidate, head, embedDim, headDim, scale) - maximum);
-        }
+
+    float sum = 0.0f;
+    for (int key = 0; key < seqLen; ++key) {
+        float value = rawScores[rowOffset + key];
+        if (causal && key > query) value = -1e9f;
+        sum += exp(value / dkRoot - maxValue);
     }
-		
-			
-	return exp(mha_score(input, qWeights, kWeights, qBiases, kBiases, query, key, head, embedDim, headDim, scale) - maximum) / denominator;
+
+    for (int key = 0; key < seqLen; ++key) {
+        float value = rawScores[rowOffset + key];
+        if (causal && key > query) value = -1e9f;
+        softmaxScores[rowOffset + key] = exp(value / dkRoot - maxValue) / sum;
+    }
 }
 
-__kernel void multi_head_attention(
-	__global const float* input,
-	__global const float* qWeights, 
-    __global const float* kWeights, 
-    __global const float* vWeights, 
-    __global const float* oWeights,
-	__global const float* qBiases, 
-    __global const float* kBiases, 
-    __global const float* vBiases, 
-    __global const float* oBiases,
-	__global float* qOutput, 
-    __global float* kOutput, 
-    __global float* vOutput, 
+/**
+ * Head context: mhaOutput[token][column] = sum_key S[head][token][key] * V[key][column]
+ */
+__kernel void attention_context(
+    __global const float* softmaxScores,
+    __global const float* v,
     __global float* mhaOutput,
-	__global float* scores,
-    __global float* finalOutput,
-	int embedDim, 
-    int seqLen, 
-    int numHeads, 
-    int headDim, 
-    float scale, 
-    int causal
-) {
-	int token = get_global_id(0);
-	int column = get_global_id(1);
-	if (token >= seqLen || column >= embedDim) return;
+    const int embedDim,
+    const int seqLen,
+    const int headDim)
+{
+    int token = get_global_id(0);
+    int column = get_global_id(1);
+    if (token >= seqLen || column >= embedDim) return;
 
-	// `qOutput`, `kOutput`, and `vOutput` also know as `q`, `k`, and `v` in the C++ host might have old data. Ensure to use `=` not `+=` to safely overwrite
-	qOutput[token * embedDim + column] = mha_q(input, qWeights, qBiases, token, embedDim, column);
-	kOutput[token * embedDim + column] = mha_q(input, kWeights, kBiases, token, embedDim, column);
-	vOutput[token * embedDim + column] = mha_q(input, vWeights, vBiases, token, embedDim, column);
+    int head = column / headDim;
+    int rowOffset = (head * seqLen + token) * seqLen;
 
-	int head = column / headDim;
-	int headColumn = column % headDim;
-	float attentionValue = 0.0f;
-	for (int key = 0; key < seqLen; ++key) {
-		float probability = mha_softmax(input, qWeights, kWeights, qBiases, kBiases, token, key, head, embedDim, seqLen, headDim, scale, causal);
-		attentionValue += probability * mha_q(input, vWeights, vBiases, key, embedDim, head * headDim + headColumn);
-
-		// `scores` might have old data. Ensure to use `=` not `+=` to safely overwrite
-		scores[(head * seqLen + token) * seqLen + key] = probability;
-	}
-
-	// `mhaOutput` might have old data. Ensure to use `=` not `+=` to safely overwrite
-	mhaOutput[token * embedDim + column] = attentionValue;
+    float value = 0.0f;
+    for (int key = 0; key < seqLen; ++key) {
+        value += softmaxScores[rowOffset + key] * v[key * embedDim + column];
+    }
+    mhaOutput[token * embedDim + column] = value;
 }
 
-__kernel void multi_head_attention_projection(
-	__global const float* mhaOutput, 
-    __global const float* oWeights, 
-    __global const float* oBiases,
-	__global float* finalOutput, 
-    int embedDim, 
-    int seqLen
-) {
-	int token = get_global_id(0);
-	int column = get_global_id(1);
+/**
+ * dMhaOutput = incomingDelta * transpose(O_weights)
+ */
+__kernel void attention_backward_dmha(
+    __global const float* incomingDelta,
+    __global const float* weights,
+    __global float* dMhaOutput,
+    const int embedDim,
+    const int seqLen)
+{
+    int token = get_global_id(0);
+    int column = get_global_id(1);
+    if (token >= seqLen || column >= embedDim) return;
 
-	if (token >= seqLen || column >= embedDim) return;
-
-	float result = oBiases[column];
-	for (int i = 0; i < embedDim; ++i) {
-		result += mhaOutput[token * embedDim + i] * oWeights[i * embedDim + column];
-	}
-	
-	// `finalOutput` might have old data. Ensure to use `=` not `+=` to safely overwrite
-	finalOutput[token * embedDim + column] = result;
+    int oWeightOffset = 3 * embedDim * embedDim;
+    float value = 0.0f;
+    for (int output = 0; output < embedDim; ++output) {
+        value += incomingDelta[token * embedDim + output] * weights[oWeightOffset + column * embedDim + output];
+    }
+    dMhaOutput[token * embedDim + column] = value;
 }
 
-__kernel void multi_head_attention_backward(
-	__global const float* incoming, 
-    __global const float* qWeights, 
-    __global const float* kWeights, 
-    __global const float* vWeights, 
-    __global const float* oWeights,
-	__global const float* qBiases, 
-    __global const float* kBiases, 
-    __global const float* vBiases,
-	__global const float* qCache, 
-    __global const float* kCache, 
-    __global const float* vCache, 
-    __global const float* scores,
-	__global float* dQ, 
-    __global float* dK, 
-    __global float* dV, 
-    __global float* dMha, 
-    __global float* dX,
-	int embedDim, 
-    int seqLen, 
-    int numHeads, 
-    int headDim, 
-    float scale, 
-    int causal
-) {
-	int token = get_global_id(0);
-	int column = get_global_id(1);
-	if (token >= seqLen || column >= embedDim) return;
-
-	int head = column / headDim;
-	int headColumn = column % headDim;
-	float dq = 0.0f;
-	float dk = 0.0f;
-	float dv = 0.0f;
-	for (int key = 0; key < seqLen; ++key) {
-		float dS = 0.0f;
-		for (int d = 0; d < headDim; ++d) dS += dMha[token * embedDim + head * headDim + d] * vCache[key * embedDim + head * headDim + d];
-		float dot = 0.0f;
-		for (int candidate = 0; candidate < seqLen; ++candidate) {
-			float candidateDS = 0.0f;
-			for (int d = 0; d < headDim; ++d) candidateDS += dMha[token * embedDim + head * headDim + d] * vCache[candidate * embedDim + head * headDim + d];
-			dot += candidateDS * scores[(head * seqLen + token) * seqLen + candidate];
-		}
-		float dScaled = scores[(head * seqLen + token) * seqLen + key] * (dS - dot);
-		if (causal && key > token) dScaled = 0.0f;
-		dq += dScaled * kCache[key * embedDim + column];
-	}
-	
-	for (int query = 0; query < seqLen; ++query) {
-		float dS = 0.0f;
-		for (int d = 0; d < headDim; ++d) dS += dMha[query * embedDim + head * headDim + d] * vCache[token * embedDim + head * headDim + d];
-		float dot = 0.0f;
-		for (int candidate = 0; candidate < seqLen; ++candidate) {
-			float candidateDS = 0.0f;
-			for (int d = 0; d < headDim; ++d) candidateDS += dMha[query * embedDim + head * headDim + d] * vCache[candidate * embedDim + head * headDim + d];
-			dot += candidateDS * scores[(head * seqLen + query) * seqLen + candidate];
-		}
-		float dScaled = scores[(head * seqLen + query) * seqLen + token] * (dS - dot);
-		if (causal && token > query) dScaled = 0.0f;
-		dk += dScaled * qCache[query * embedDim + column];
-		dv += scores[(head * seqLen + query) * seqLen + token] * dMha[query * embedDim + column];
-	}
-	dQ[token * embedDim + column] = dq * scale;
-	dK[token * embedDim + column] = dk * scale;
-	dV[token * embedDim + column] = dv;
+// dS read from one head: dot product of dMhaOutput[query] and V[key] inside the head slice
+inline float attention_head_dot(
+    __global const float* dMhaOutput,
+    __global const float* v,
+    const int query,
+    const int key,
+    const int headOffset,
+    const int embedDim,
+    const int headDim)
+{
+    float value = 0.0f;
+    for (int d = 0; d < headDim; ++d) {
+        value += dMhaOutput[query * embedDim + headOffset + d] * v[key * embedDim + headOffset + d];
+    }
+    return value;
 }
 
-__kernel void multi_head_attention_backward_dmha(
-	__global const float* incoming, 
-    __global const float* oWeights, 
-    __global float* dMha,
-	int embedDim, 
-    int seqLen
-) {
-	int token = get_global_id(0);
-	int column = get_global_id(1);
-	if (token >= seqLen || column >= embedDim) return;
-	float value = 0.0f;
-	for (int output = 0; output < embedDim; ++output) value += incoming[token * embedDim + output] * oWeights[column * embedDim + output];
-	dMha[token * embedDim + column] = value;
+/**
+ * Softmax derivative, scale by dkRoot and causal mask for every head row.
+ * dS = dMhaOutput * transpose(V) is computed on the fly inside the head slice.
+ */
+__kernel void attention_backward_dsoftmax(
+    __global const float* softmaxScores,
+    __global const float* dMhaOutput,
+    __global const float* v,
+    __global float* gradScores,
+    const int embedDim,
+    const int seqLen,
+    const int numHeads,
+    const int headDim,
+    const float dkRoot,
+    const int causal)
+{
+    int row = get_global_id(0); // head * seqLen + query
+    if (row >= numHeads * seqLen) return;
+
+    int head = row / seqLen;
+    int query = row % seqLen;
+    int headOffset = head * headDim;
+    int rowOffset = row * seqLen;
+
+    // dot = sum_key dS[key] * S[key] for this row
+    float dot = 0.0f;
+    for (int key = 0; key < seqLen; ++key) {
+        float dS = attention_head_dot(dMhaOutput, v, query, key, headOffset, embedDim, headDim);
+        dot += dS * softmaxScores[rowOffset + key];
+    }
+
+    for (int key = 0; key < seqLen; ++key) {
+        float dS = attention_head_dot(dMhaOutput, v, query, key, headOffset, embedDim, headDim);
+        float dScaled = softmaxScores[rowOffset + key] * (dS - dot);
+        if (causal && key > query) dScaled = 0.0f;
+        gradScores[rowOffset + key] = dScaled / dkRoot;
+    }
 }
 
-__kernel void multi_head_attention_backward_dx(
-	__global const float* dQ, 
-    __global const float* dK, 
+/**
+ * dV[token][column] = sum_query S[head][query][token] * dMhaOutput[query][column]
+ */
+__kernel void attention_backward_dv(
+    __global const float* softmaxScores,
+    __global const float* dMhaOutput,
+    __global float* dV,
+    const int embedDim,
+    const int seqLen,
+    const int headDim)
+{
+    int token = get_global_id(0);
+    int column = get_global_id(1);
+    if (token >= seqLen || column >= embedDim) return;
+
+    int head = column / headDim;
+    float value = 0.0f;
+    for (int query = 0; query < seqLen; ++query) {
+        value += softmaxScores[(head * seqLen + query) * seqLen + token] * dMhaOutput[query * embedDim + column];
+    }
+    dV[token * embedDim + column] = value;
+}
+
+/**
+ * dQ[token][column] = sum_key gradScores[head][token][key] * K[key][column]
+ */
+__kernel void attention_backward_dq(
+    __global const float* gradScores,
+    __global const float* k,
+    __global float* dQ,
+    const int embedDim,
+    const int seqLen,
+    const int headDim)
+{
+    int token = get_global_id(0);
+    int column = get_global_id(1);
+    if (token >= seqLen || column >= embedDim) return;
+
+    int head = column / headDim;
+    int rowOffset = (head * seqLen + token) * seqLen;
+
+    float value = 0.0f;
+    for (int key = 0; key < seqLen; ++key) {
+        value += gradScores[rowOffset + key] * k[key * embedDim + column];
+    }
+    dQ[token * embedDim + column] = value;
+}
+
+/**
+ * dK[token][column] = sum_query gradScores[head][query][token] * Q[query][column]
+ */
+__kernel void attention_backward_dk(
+    __global const float* gradScores,
+    __global const float* q,
+    __global float* dK,
+    const int embedDim,
+    const int seqLen,
+    const int headDim)
+{
+    int token = get_global_id(0);
+    int column = get_global_id(1);
+    if (token >= seqLen || column >= embedDim) return;
+
+    int head = column / headDim;
+    float value = 0.0f;
+    for (int query = 0; query < seqLen; ++query) {
+        value += gradScores[(head * seqLen + query) * seqLen + token] * q[query * embedDim + column];
+    }
+    dK[token * embedDim + column] = value;
+}
+
+/**
+ * dX[token][column] = sum_e (dQ*Q_weights^T + dK*K_weights^T + dV*V_weights^T)
+ * The projection weights are read from the packed blocks 0, 1 and 2.
+ */
+__kernel void attention_backward_dx(
+    __global const float* dQ,
+    __global const float* dK,
     __global const float* dV,
-	__global const float* qWeights, 
-    __global const float* kWeights, 
-    __global const float* vWeights,
-	__global float* dX, 
-    int embedDim
-) {
-	int token = get_global_id(0);
-	int column = get_global_id(1);
-	if (token >= get_global_size(0) || column >= embedDim) return;
-	float value = 0.0f;
-	for (int e = 0; e < embedDim; ++e) {
-		value += dQ[token * embedDim + e] * qWeights[column * embedDim + e];
-		value += dK[token * embedDim + e] * kWeights[column * embedDim + e];
-		value += dV[token * embedDim + e] * vWeights[column * embedDim + e];
-	}
-	dX[token * embedDim + column] = value;
+    __global const float* weights,
+    __global float* dX,
+    const int embedDim,
+    const int seqLen)
+{
+    int token = get_global_id(0);
+    int column = get_global_id(1);
+    if (token >= seqLen || column >= embedDim) return;
+
+    int matrixSize = embedDim * embedDim;
+    float value = 0.0f;
+    for (int e = 0; e < embedDim; ++e) {
+        int weightIndex = column * embedDim + e;
+        value += dQ[token * embedDim + e] * weights[weightIndex];
+        value += dK[token * embedDim + e] * weights[matrixSize + weightIndex];
+        value += dV[token * embedDim + e] * weights[2 * matrixSize + weightIndex];
+    }
+    dX[token * embedDim + column] = value;
 }
 
+/**
+ * Accumulates the weight and bias gradients of Q, K, V and O blocks.
+ * `block` selects the projection: 0 = Q, 1 = K, 2 = V, 3 = O (uses mhaOutput and dMhaOutput).
+ * The gradients are accumulated with `+=` into the shared buffers read by the optimizer.
+ */
 __kernel void accumulate_attention_weight_and_bias_grads(
-	__global const float* input,
-	__global const float* mhaOutput,
-	__global const float* dQ,
-	__global const float* dK,
-	__global const float* dV,
-	__global const float* dMhaOutput,
-	__global float* weightGrads,
-	__global float* biasGrads,
-	int embedDim,
-	int seqLen
-) {
-	int block = get_global_id(0);
-	int inputIndex = get_global_id(1);
-	int outputIndex = get_global_id(2);
-	if (block >= 4 || inputIndex >= embedDim || outputIndex >= embedDim) return;
+    __global const float* input,
+    __global const float* mhaOutput,
+    __global const float* dQ,
+    __global const float* dK,
+    __global const float* dV,
+    __global const float* dMhaOutput,
+    __global float* weightGrads,
+    __global float* biasGrads,
+    const int embedDim,
+    const int seqLen)
+{
+    int block = get_global_id(0);
+    int inputIndex = get_global_id(1);
+    int outputIndex = get_global_id(2);
+    if (block >= 4 || inputIndex >= embedDim || outputIndex >= embedDim) return;
 
-	float sum = 0.0f;
-	float biasSum = 0.0f;
-	for (int t = 0; t < seqLen; t++) {
-		float activation = block == 3
-			? mhaOutput[t * embedDim + inputIndex]
-			: input[t * embedDim + inputIndex];
-		float delta = block == 0
-			? dQ[t * embedDim + outputIndex]
-			: (block == 1
-				? dK[t * embedDim + outputIndex]
-				: (block == 2
-					? dV[t * embedDim + outputIndex]
-					: dMhaOutput[t * embedDim + outputIndex]));
-		sum += activation * delta;
-		biasSum += delta;
-	}
-	weightGrads[block * embedDim * embedDim + inputIndex * embedDim + outputIndex] += sum;
-	if (inputIndex == 0) {
-		biasGrads[block * embedDim + outputIndex] += biasSum;
-	}
+    float sum = 0.0f;
+    float biasSum = 0.0f;
+    for (int t = 0; t < seqLen; ++t) {
+        float activation = block == 3
+            ? mhaOutput[t * embedDim + inputIndex]
+            : input[t * embedDim + inputIndex];
+        float delta = block == 0
+            ? dQ[t * embedDim + outputIndex]
+            : (block == 1
+                ? dK[t * embedDim + outputIndex]
+                : (block == 2
+                    ? dV[t * embedDim + outputIndex]
+                    : dMhaOutput[t * embedDim + outputIndex]));
+        sum += activation * delta;
+        biasSum += delta;
+    }
+    weightGrads[block * embedDim * embedDim + inputIndex * embedDim + outputIndex] += sum;
+    if (inputIndex == 0) {
+        biasGrads[block * embedDim + outputIndex] += biasSum;
+    }
 }

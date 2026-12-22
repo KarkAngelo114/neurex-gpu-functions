@@ -29,9 +29,11 @@
         "src/loss.cpp",
         "src/normalizers.cpp",
         "src/transConv.cpp",
-        "src/attention.cpp",
+        "src/simpleAttention.cpp",
+        "src/multiHeadAttention.cpp",
         "src/encoding.cpp",
-        "src/positionDense.cpp"
+        "src/positionDense.cpp",
+        "src/math-modules/math-modules.cpp"
       ],
       "include_dirs": [
         "<!@(node -p \"require('node-addon-api').include\")",

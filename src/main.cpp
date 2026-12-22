@@ -16,7 +16,8 @@ void loss(Napi::Env env, Napi::Object exports);
 void recurrentFunc(Napi::Env env, Napi::Object exports);
 void normalizers(Napi::Env env, Napi::Object exports);
 void transConvFunc(Napi::Env env, Napi::Object exports);
-void attentionFunctions(Napi::Env env, Napi::Object exports);
+void simple_attention_function(Napi::Env env, Napi::Object exports);
+void multiHeadAttention(Napi::Env env, Napi::Object exports);
 void encoders(Napi::Env env, Napi::Object exports);
 void positional_dense(Napi::Env env, Napi::Object exports);
 
@@ -37,7 +38,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     recurrentFunc(env, exports);
     normalizers(env, exports);
     transConvFunc(env, exports);
-    attentionFunctions(env, exports);
+    simple_attention_function(env, exports);
+    multiHeadAttention(env, exports);
     encoders(env, exports);
     positional_dense(env, exports);
     return exports;
