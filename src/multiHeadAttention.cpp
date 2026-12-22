@@ -1,8 +1,17 @@
 #include <napi.h>
+#include <omp.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+#include "globals/globals.h"
 #include "math-modules/exports.h"
 
 using Float32Array = Napi::Float32Array;
 using String = std::string;
+using FloatArray = std::vector<float>;
 
 static void applyCausalMask(float* scores, int seqLen, float maskValue) {
     for (int i = 0; i < seqLen; i++) {
@@ -33,13 +42,12 @@ static void softmax(const float* input, int length, float* output) {
     }
 }
 
-
-Napi::Value CoreMultiHeadAttention_CPU(const Napi::Callback& info) {
+Napi::Value CoreMultiHeadAttention_CPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
     Float32Array inputTensor = info[0].As<Napi::Float32Array>();
     Float32Array weights = info[1].As<Napi::Float32Array>();
-    Float32Arrayy biases = info[2].As<Napi::Float32Array>();
+    Float32Array biases = info[2].As<Napi::Float32Array>();
     int embedDim = info[3].As<Napi::Number>().Int32Value();
     int seqLen = info[4].As<Napi::Number>().Int32Value();
     int numHeads = info[5].As<Napi::Number>().Int32Value();
@@ -49,12 +57,17 @@ Napi::Value CoreMultiHeadAttention_CPU(const Napi::Callback& info) {
     String modelID = info[9].As<Napi::String>().Utf8Value();
     String layerID = info[10].As<Napi::String>().Utf8Value();
 
-    float* input = inputTensor.Data();
+    const int64_t matrixSize64 = static_cast<int64_t>(embedDim) * embedDim;
+    const int64_t inputSize64 = static_cast<int64_t>(seqLen) * embedDim;
+    const int64_t scoresSize64 = static_cast<int64_t>(numHeads) * seqLen * seqLen;
+    const int matrixSize = static_cast<int>(matrixSize64);
+    const int inputSize = static_cast<int>(inputSize64);
+    const int scoresSize = static_cast<int>(scoresSize64);
+
     float* w = weights.Data();
     float* b = biases.Data();
 
-    // unpack QKVO weights and biases
-    int matrixSize = embedDim * embedDim;
+    // Q, K, V, and O projections are stored consecutively.
     float* Q_w = w;
     float* K_w = w + matrixSize;
     float* V_w = w + matrixSize * 2;
@@ -64,39 +77,90 @@ Napi::Value CoreMultiHeadAttention_CPU(const Napi::Callback& info) {
     float* V_b = b + embedDim * 2;
     float* O_b = b + embedDim * 3;
 
-    int size = seqLen * embedDim;
-    int s_per_head_size = numHeads * seqLen * seqLen;
-    int scoresPerHead = seqLen * seqLen;
+    Float32Array Q = getOrCreateBuffer(env, modelID, layerID + "_mha_Q", inputSize);
+    Float32Array K = getOrCreateBuffer(env, modelID, layerID + "_mha_K", inputSize);
+    Float32Array V = getOrCreateBuffer(env, modelID, layerID + "_mha_V", inputSize);
+    Float32Array mhaOutput = getOrCreateBuffer(env, modelID, layerID + "_mha_output", inputSize);
+    Float32Array finalOutput = getOrCreateBuffer(env, modelID, layerID + "_mha_final_output", inputSize);
+    Float32Array S_perHead = getOrCreateBuffer(env, modelID, layerID + "_mha_scores", scoresSize);
 
-    Float32Array Q = getOrCreateBuffer(env, modelID, layerID, size);
-    Float32Array K = getOrCreateBuffer(env, modelID, layerID, size);
-    Float32Array V = getOrCreateBuffer(env, modelID, layerID, size);
-    Float32Array mhaOutput = getOrCreateBuffer(env, modelID, layerID, size);
-    Float32Array finalOutput = getOrCreateBuffer(env, modelID, layerID, size);
-    Float32Array S_perHead = getOrCreateBuffer(env, modelID, layerID, s_per_head_size);
+    float* inputData = inputTensor.Data();
+    float* QData = Q.Data();
+    float* KData = K.Data();
+    float* VData = V.Data();
+    float* mhaOutputData = mhaOutput.Data();
+    float* finalOutputData = finalOutput.Data();
+    float* scoresData = S_perHead.Data();
 
-    // project input to Query(Q), Key(K), and Value(V)
+    // Project every sequence position into Q, K, and V.
     #pragma omp parallel for
     for (int t = 0; t < seqLen; t++) {
         int offset = t * embedDim;
-        float* input_t = inputTensor.Data() + offset;
-
-        MatMul(input_t, Q_w, Q_b, Q.Data() + offset, embedDim, embedDim); // Q
-        MatMul(input_t, K_w, K_b, K.Data() + offset, embedDim, embedDim); // K
-        MatMul(input_t, V_w, V_b, V.Data() + offset, embedDim, embedDim); // V
-
+        float* inputRow = inputData + offset;
+        MatMul(inputRow, Q_w, Q_b, QData + offset, embedDim, embedDim);
+        MatMul(inputRow, K_w, K_b, KData + offset, embedDim, embedDim);
+        MatMul(inputRow, V_w, V_b, VData + offset, embedDim, embedDim);
     }
 
-    // process heads independently in parallel
+    // Compute attention independently for each head, writing into disjoint output slices.
+    const int scoresPerHead = seqLen * seqLen;
     #pragma omp parallel for
     for (int h = 0; h < numHeads; h++) {
         int headOffset = h * headDim;
+        int scoresOffset = h * scoresPerHead;
+        FloatArray headK(static_cast<size_t>(seqLen) * headDim);
+        FloatArray transposedK(static_cast<size_t>(headDim) * seqLen);
+        FloatArray headV(static_cast<size_t>(seqLen) * headDim);
 
+        for (int t = 0; t < seqLen; t++) {
+            for (int d = 0; d < headDim; d++) {
+                headK[t * headDim + d] = KData[t * embedDim + headOffset + d];
+                headV[t * headDim + d] = VData[t * embedDim + headOffset + d];
+            }
+        }
 
+        transpose2D(headK.data(), seqLen, headDim, transposedK.data());
+
+        float* headScores = scoresData + scoresOffset;
+
+        for (int t = 0; t < seqLen; t++) {
+            float* scoreRow = headScores + t * seqLen;
+            float* queryRow = QData + t * embedDim + headOffset;
+
+            linear_matrix(queryRow, transposedK.data(), scoreRow, headDim, seqLen);
+            scale(scoreRow, seqLen, dkRoot);
+        }
+
+        if (useCausalMasking) {
+            applyCausalMask(headScores, seqLen, -1e9f);
+        }
+
+        for (int t = 0; t < seqLen; t++) {
+            float* scoreRow = headScores + t * seqLen;
+            softmax(scoreRow, seqLen, scoreRow);
+            linear_matrix(scoreRow, headV.data(), mhaOutputData + t * embedDim + headOffset, seqLen, headDim);
+        }
     }
+
+    // Apply the output projection after concatenating the head outputs.
+    #pragma omp parallel for
+    for (int t = 0; t < seqLen; t++) {
+        const int offset = t * embedDim;
+        MatMul(mhaOutputData + offset, O_w, O_b, finalOutputData + offset, embedDim, embedDim);
+    }
+
+    Napi::Object result = Napi::Object::New(env);
+    result.Set("X", inputTensor);
+    result.Set("Q", Q);
+    result.Set("K", K);
+    result.Set("V", V);
+    result.Set("mhaOutput", mhaOutput);
+    result.Set("S_perHead", S_perHead);
+    result.Set("finalOutput", finalOutput);
+    return result;
 }
 
-Napi::Value MHA_Wrapper(const Napi::Callback& info) {
+Napi::Value MHA_Wrapper(const Napi::CallbackInfo& info) {
     return CoreMultiHeadAttention_CPU(info);
 }
 

@@ -1,5 +1,7 @@
 #include <napi.h>
 #include <omp.h>
+#include <string>
+#include <vector>
 #include "math-modules/exports.h"
 #include "global_activations/global_activations.h"
 
