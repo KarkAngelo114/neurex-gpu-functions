@@ -7,7 +7,7 @@ void MatMul(float* x, float* w, float* b, float* outputBufferSource, int inputSi
         outputBufferSource[i] = b[i];
     }
 
-    #pragma omp parrallel for
+    #pragma omp parallel for
     for (int i = 0; i < inputSize; i++) {
         const float v = x[i];
         const int offset = i * outputSize;
