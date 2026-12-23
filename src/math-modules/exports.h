@@ -47,7 +47,7 @@ void transpose2D(float* matrix, int rows, int cols, float* output);
  * @param inputSize input size value
  * @param outputSize output size value
  */
-void linear_matrix(float* x, float* mat, float* output, int inputSize, int outputSize);
+void dotProduct(float* x, float* mat, float* output, int inputSize, int outputSize);
 
 /**
  * scales values in a vector buffer with a `scaling value` in place

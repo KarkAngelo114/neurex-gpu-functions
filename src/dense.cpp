@@ -5,6 +5,7 @@
 #include "gpu/gpu_context.h"
 #include "globals/globals.h"
 #include "global_activations/global_activations.h"
+#include "math-modules/exports.h"
 #include <vector>
 #include <cmath>
 #include <algorithm>
@@ -23,7 +24,6 @@ static IntArray Vectorize(const Napi::Array& arr) {
 }
 
 // ============== MatMul ==============
-
 Napi::Value DenseForward_GPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Float32Array input = info[0].As<Napi::Float32Array>();
@@ -143,22 +143,10 @@ Napi::Value DenseForward_CPU(const Napi::CallbackInfo& info) {
     float* activated_output = activated_output_vector.Data();
     float* z_values = z_values_vector.Data();
 
-    
-    #pragma omp unroll partial(4)
-    for (int i = 0; i < outputSize; i++) {
-        z_values[i] = b[i];
-    }
+    // run matmul
+    MatMul(in, w, b, z_values, inputSize, outputSize);
 
-    for (int i = 0; i < inputSize; i++) {
-        const float v = in[i];
-        const int offset = i * outputSize;
-
-        #pragma omp unroll partial(4)
-        for (int j = 0; j < outputSize; j++) {
-            z_values[j] += v * w[offset + j];
-        }
-    }
-
+    // apply activation
     activations[activationType](z_values_vector, activated_output_vector);
     
     Napi::Object output = Napi::Object::New(env);
@@ -218,20 +206,11 @@ Napi::Value DeltaMatMul_CPU(const Napi::CallbackInfo& info) {
     Napi::Float32Array output = getOrCreateBuffer(env, modelID, layerID+"_matmul_backward", inputSize);
 
     float* d = delta.Data();
-    const float* w = weights.Data();
+    float* w = weights.Data();
     float* o = output.Data();
-    
-    for (int i = 0; i < inputSize; i++) {
-        float sum = 0.0f;
-        size_t offset = i * outputSize;
 
-        #pragma omp unroll partial(4)        
-        for (size_t j = 0; j < outputSize; j++) {
-            sum += w[offset + j] * d[j];
-        }
-
-        o[i] = sum;
-    }
+    // Perform transposed multiplication for delta projection through weights
+    TransposedMatMul(d, w, o, inputSize, outputSize);
 
     return output;
 }

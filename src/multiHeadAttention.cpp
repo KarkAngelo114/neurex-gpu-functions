@@ -127,7 +127,7 @@ Napi::Value CoreMultiHeadAttention_CPU(const Napi::CallbackInfo& info) {
             float* scoreRow = headScores + t * seqLen;
             float* queryRow = QData + t * embedDim + headOffset;
 
-            linear_matrix(queryRow, transposedK.data(), scoreRow, headDim, seqLen);
+            dotProduct(queryRow, transposedK.data(), scoreRow, headDim, seqLen);
             scale(scoreRow, seqLen, dkRoot);
         }
 
@@ -138,7 +138,7 @@ Napi::Value CoreMultiHeadAttention_CPU(const Napi::CallbackInfo& info) {
         for (int t = 0; t < seqLen; t++) {
             float* scoreRow = headScores + t * seqLen;
             softmax(scoreRow, seqLen, scoreRow);
-            linear_matrix(scoreRow, headV.data(), mhaOutputData + t * embedDim + headOffset, seqLen, headDim);
+            dotProduct(scoreRow, headV.data(), mhaOutputData + t * embedDim + headOffset, seqLen, headDim);
         }
     }
 

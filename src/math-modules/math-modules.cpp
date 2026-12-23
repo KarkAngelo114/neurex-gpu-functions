@@ -53,7 +53,7 @@ void transpose2D(float* matrix, int rows, int cols, float* output) {
     }
 }
 
-void linear_matrix(float* x, float* mat, float* output, int inputSize, int outputSize) {
+void dotProduct(float* x, float* mat, float* output, int inputSize, int outputSize) {
     #pragma omp unroll partial(4)
     for (int j = 0; j < outputSize; j++) {
         output[j] = 0.0f;
