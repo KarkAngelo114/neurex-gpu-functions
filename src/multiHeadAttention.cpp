@@ -13,6 +13,17 @@ using Float32Array = Napi::Float32Array;
 using String = std::string;
 using FloatArray = std::vector<float>;
 
+static void attentionDotProduct(float* input, float* matrix, float* output, int inputSize, int outputSize) {
+    #pragma omp parallel for
+    for (int j = 0; j < outputSize; j++) {
+        float sum = 0.0f;
+        for (int i = 0; i < inputSize; i++) {
+            sum += input[i] * matrix[i * outputSize + j];
+        }
+        output[j] = sum;
+    }
+}
+
 static void applyCausalMask(float* scores, int seqLen, float maskValue) {
     for (int i = 0; i < seqLen; i++) {
         #pragma omp unroll partial(4)
@@ -39,6 +50,120 @@ static void softmax(const float* input, int length, float* output) {
     #pragma omp unroll partial(4)
     for (int i = 0; i < length; i++) {
         output[i] /= sum;
+    }
+}
+
+static void computeAttentionHeadGradients(float* scores, float* query, float* key, float* value, float* headOutputDelta, int seqLen, int headDim, float dkRoot, bool useCausalMasking, float* queryDelta, float* keyDelta, float* valueDelta) {
+    
+    FloatArray transposedValue(static_cast<size_t>(headDim) * seqLen);
+    FloatArray transposedScores(static_cast<size_t>(seqLen) * seqLen);
+    FloatArray scoreDelta(static_cast<size_t>(seqLen) * seqLen);
+    FloatArray scaledDelta(static_cast<size_t>(seqLen) * seqLen);
+    FloatArray scoreGradient(static_cast<size_t>(seqLen) * seqLen);
+    FloatArray transposedScoreGradient(static_cast<size_t>(seqLen) * seqLen);
+    FloatArray valueGradient(static_cast<size_t>(seqLen) * headDim);
+
+    transpose2D(value, seqLen, headDim, transposedValue.data());
+    transpose2D(scores, seqLen, seqLen, transposedScores.data());
+
+    for (int t = 0; t < seqLen; t++) {
+        dotProduct(
+            headOutputDelta + t * headDim,
+            transposedValue.data(),
+            scoreDelta.data() + t * seqLen,
+            headDim,
+            seqLen
+        );
+    }
+
+    for (int t = 0; t < seqLen; t++) {
+        dotProduct(
+            transposedScores.data() + t * seqLen,
+            headOutputDelta,
+            valueGradient.data() + t * headDim,
+            seqLen,
+            headDim
+        );
+    }
+
+    for (int t = 0; t < seqLen; t++) {
+        const int rowOffset = t * seqLen;
+        const float* scoreRow = scores + rowOffset;
+        const float* deltaRow = scoreDelta.data() + rowOffset;
+        float dot = 0.0f;
+
+        #pragma omp unroll partial(4)
+        for (int j = 0; j < seqLen; j++) {
+            dot += scoreRow[j] * deltaRow[j];
+        }
+
+        #pragma omp unroll partial(4)
+        for (int j = 0; j < seqLen; j++) {
+            scaledDelta[rowOffset + j] = scoreRow[j] * (deltaRow[j] - dot);
+            if (useCausalMasking && j > t) {
+                scaledDelta[rowOffset + j] = 0.0f;
+            }
+        }
+    }
+
+    #pragma omp unroll partial(4)
+    for (int i = 0; i < seqLen * seqLen; i++) {
+        scoreGradient[i] = scaledDelta[i] / dkRoot;
+    }
+
+    transpose2D(scoreGradient.data(), seqLen, seqLen, transposedScoreGradient.data());
+    for (int t = 0; t < seqLen; t++) {
+        dotProduct(
+            scoreGradient.data() + t * seqLen,
+            key,
+            queryDelta + t * headDim,
+            seqLen,
+            headDim
+        );
+
+        dotProduct(
+            transposedScoreGradient.data() + t * seqLen,
+            query,
+            keyDelta + t * headDim,
+            seqLen,
+            headDim
+        );
+    }
+
+    #pragma omp unroll partial(4)
+    for (int i = 0; i < seqLen * headDim; i++) {
+        valueDelta[i] = valueGradient[i];
+    }
+
+}
+
+static void accumulateMhaProjectionGradients(const float* queryDelta, const float* keyDelta, const float* valueDelta, const float* outputDelta, const float* mhaOutput, const float* layerInput, float* weightGrads, float* biasGrads, int embedDim, int seqLen ) {
+
+    const size_t matrixSize = static_cast<size_t>(embedDim) * embedDim;
+    const float* deltas[] = {queryDelta, keyDelta, valueDelta, outputDelta};
+    const float* inputs[] = {layerInput, layerInput, layerInput, mhaOutput};
+
+    for (int t = 0; t < seqLen; t++) {
+        const size_t rowOffset = static_cast<size_t>(t) * embedDim;
+        for (int block = 0; block < 4; block++) {
+            const size_t blockOffset = static_cast<size_t>(block) * matrixSize;
+            const size_t biasOffset = static_cast<size_t>(block) * embedDim;
+
+            for (int i = 0; i < embedDim; i++) {
+                const float inputValue = inputs[block][rowOffset + i];
+                const size_t weightRowOffset = blockOffset + static_cast<size_t>(i) * embedDim;
+                
+                #pragma omp unroll partial(4)
+                for (int j = 0; j < embedDim; j++) {
+                    weightGrads[weightRowOffset + j] += inputValue * deltas[block][rowOffset + j];
+                }
+            }
+
+            #pragma omp unroll partial(4)
+            for (int j = 0; j < embedDim; j++) {
+                biasGrads[biasOffset + j] += deltas[block][rowOffset + j];
+            }
+        }
     }
 }
 
@@ -160,10 +285,162 @@ Napi::Value CoreMultiHeadAttention_CPU(const Napi::CallbackInfo& info) {
     return result;
 }
 
+Napi::Value CoreMultiHeadAttentionBackward_CPU(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    Float32Array incomingDelta = info[0].As<Napi::Float32Array>();
+    Float32Array weights = info[1].As<Napi::Float32Array>();
+    Float32Array Q = info[2].As<Napi::Float32Array>();
+    Float32Array K = info[3].As<Napi::Float32Array>();
+    Float32Array V = info[4].As<Napi::Float32Array>();
+    Float32Array S = info[5].As<Napi::Float32Array>();
+    Float32Array mhaOutput = info[6].As<Napi::Float32Array>();
+    Float32Array layerInputTensor = info[7].As<Napi::Float32Array>();
+    Float32Array weightGrads = info[8].As<Napi::Float32Array>();
+    Float32Array biasGrads = info[9].As<Napi::Float32Array>();
+    int embedDim = info[10].As<Napi::Number>().Int32Value();
+    int seqLen = info[11].As<Napi::Number>().Int32Value();
+    int numHeads = info[12].As<Napi::Number>().Int32Value();
+    int headDim = info[13].As<Napi::Number>().Int32Value();
+    float dkRoot = info[14].As<Napi::Number>().FloatValue();
+    bool useCausalMask = info[15].As<Napi::Boolean>().Value();
+
+    float* w = weights.Data();
+    float* layerInput = layerInputTensor.Data();
+    float* Q_ptr = Q.Data();
+    float* K_ptr = K.Data();
+    float* V_ptr = V.Data();
+    float* scores = S.Data();
+
+    int matrixSize = embedDim * embedDim;
+    float* O_w = w + matrixSize * 3;
+
+    FloatArray transposedOWeights(static_cast<size_t>(matrixSize));
+    Float32Array dMhaOutput = Float32Array::New(env, seqLen * embedDim);
+    Float32Array dQ = Float32Array::New(env, seqLen * embedDim);
+    Float32Array dK = Float32Array::New(env, seqLen * embedDim);
+    Float32Array dV = Float32Array::New(env, seqLen * embedDim);
+    transpose2D(O_w, embedDim, embedDim, transposedOWeights.data());
+
+    #pragma omp parallel for
+    for (int t = 0; t < seqLen; t++) {
+        int offset = t * embedDim;
+        dotProduct(
+            incomingDelta.Data() + offset,
+            transposedOWeights.data(),
+            dMhaOutput.Data() + offset,
+            embedDim,
+            embedDim
+        );
+    }
+
+    #pragma omp parallel for
+    for (int h = 0; h < numHeads; h++) {
+        const int headOffset = h * headDim;
+        const int scoreOffset = h * seqLen * seqLen;
+        FloatArray headQ(static_cast<size_t>(seqLen) * headDim);
+        FloatArray headK(static_cast<size_t>(seqLen) * headDim);
+        FloatArray headV(static_cast<size_t>(seqLen) * headDim);
+        FloatArray headOutputDelta(static_cast<size_t>(seqLen) * headDim);
+        FloatArray headQDelta(static_cast<size_t>(seqLen) * headDim);
+        FloatArray headKDelta(static_cast<size_t>(seqLen) * headDim);
+        FloatArray headVDelta(static_cast<size_t>(seqLen) * headDim);
+
+        
+        for (int t = 0; t < seqLen; t++) {
+            const int headRowOffset = t * headDim;
+            const int rowOffset = t * embedDim + headOffset;
+            
+            #pragma omp unroll partial(4)
+            for (int d = 0; d < headDim; d++) {
+                headQ[headRowOffset + d] = Q_ptr[rowOffset + d];
+                headK[headRowOffset + d] = K_ptr[rowOffset + d];
+                headV[headRowOffset + d] = V_ptr[rowOffset + d];
+                headOutputDelta[headRowOffset + d] = dMhaOutput.Data()[rowOffset + d];
+            }
+        }
+
+        computeAttentionHeadGradients(
+            scores + scoreOffset,
+            headQ.data(),
+            headK.data(),
+            headV.data(),
+            headOutputDelta.data(),
+            seqLen,
+            headDim,
+            dkRoot,
+            useCausalMask,
+            headQDelta.data(),
+            headKDelta.data(),
+            headVDelta.data()
+        );
+
+        for (int t = 0; t < seqLen; t++) {
+            const int headRowOffset = t * headDim;
+            const int rowOffset = t * embedDim + headOffset;
+            for (int d = 0; d < headDim; d++) {
+                dQ.Data()[rowOffset + d] = headQDelta[headRowOffset + d];
+                dK.Data()[rowOffset + d] = headKDelta[headRowOffset + d];
+                dV.Data()[rowOffset + d] = headVDelta[headRowOffset + d];
+            }
+        }
+    }
+
+    FloatArray transposedQWeights(static_cast<size_t>(matrixSize));
+    FloatArray transposedKWeights(static_cast<size_t>(matrixSize));
+    FloatArray transposedVWeights(static_cast<size_t>(matrixSize));
+    transpose2D(w, embedDim, embedDim, transposedQWeights.data());
+    transpose2D(w + matrixSize, embedDim, embedDim, transposedKWeights.data());
+    transpose2D(w + matrixSize * 2, embedDim, embedDim, transposedVWeights.data());
+
+    Float32Array dX = Float32Array::New(env, seqLen * embedDim);
+    FloatArray fromQ(static_cast<size_t>(embedDim));
+    FloatArray fromK(static_cast<size_t>(embedDim));
+    FloatArray fromV(static_cast<size_t>(embedDim));
+
+    #pragma omp parallel for
+    for (int t = 0; t < seqLen; t++) {
+        const int offset = t * embedDim;
+
+        dotProduct(dQ.Data() + offset, transposedQWeights.data(), fromQ.data(), embedDim, embedDim);
+        dotProduct(dK.Data() + offset, transposedKWeights.data(), fromK.data(), embedDim, embedDim);
+        dotProduct(dV.Data() + offset, transposedVWeights.data(), fromV.data(), embedDim, embedDim);
+
+        #pragma omp unroll partial(4)
+        for (int d = 0; d < embedDim; d++) {
+            dX.Data()[offset + d] = fromQ[d] + fromK[d] + fromV[d];
+        }
+    }
+
+    accumulateMhaProjectionGradients(
+        dQ.Data(),
+        dK.Data(),
+        dV.Data(),
+        dMhaOutput.Data(),
+        mhaOutput.Data(),
+        layerInput,
+        weightGrads.Data(),
+        biasGrads.Data(),
+        embedDim,
+        seqLen
+    );
+
+    Napi::Object result = Napi::Object::New(env);
+    result.Set("delta", dX);
+    result.Set("weightGrads", weightGrads);
+    result.Set("biasGrads", biasGrads);
+    return result;
+}
+
 Napi::Value MHA_Wrapper(const Napi::CallbackInfo& info) {
     return CoreMultiHeadAttention_CPU(info);
 }
 
+Napi::Value MHA_backward_wrapper(const Napi::CallbackInfo& info) {
+    return CoreMultiHeadAttentionBackward_CPU(info);
+}
+
 void multiHeadAttention(Napi::Env env, Napi::Object exports) {
     exports.Set("CoreMultiHeadAttention", Napi::Function::New(env, MHA_Wrapper));
+    exports.Set("CoreMultiHeadAttentionBackward", Napi::Function::New(env, MHA_backward_wrapper));
 }

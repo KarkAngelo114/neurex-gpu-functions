@@ -7,7 +7,6 @@ void MatMul(float* x, float* w, float* b, float* outputBufferSource, int inputSi
         outputBufferSource[i] = b[i];
     }
 
-    #pragma omp parallel for
     for (int i = 0; i < inputSize; i++) {
         const float v = x[i];
         const int offset = i * outputSize;
@@ -59,7 +58,6 @@ void dotProduct(float* x, float* mat, float* output, int inputSize, int outputSi
         output[j] = 0.0f;
     }
 
-    #pragma omp parallel for
     for (int i = 0; i < inputSize; i++) {
         float v = x[i];
         int rowStart = i * outputSize;
