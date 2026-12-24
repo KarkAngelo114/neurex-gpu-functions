@@ -112,7 +112,7 @@ Napi::Value CoreSimpleAttention_GPU(const Napi::CallbackInfo& info) {
     size_t global_size[2] = {
         (size_t)seqLen,
         (size_t)embedDim
-    }
+    };
 
     clEnqueueNDRangeKernel(queue, projectToQKV_kernel, 2, nullptr, global_size, nullptr, 0, nullptr, nullptr);
 
@@ -135,7 +135,7 @@ Napi::Value CoreSimpleAttention_GPU(const Napi::CallbackInfo& info) {
     size_t seqLen_by_seqLen_size[2] = {
         (size_t)seqLen,
         (size_t)seqLen
-    }
+    };
 
     clEnqueueNDRangeKernel(queue, scale_dot_product_kernel, 2, nullptr, seqLen_by_seqLen_size, nullptr, 0, nullptr, nullptr);
 
