@@ -184,6 +184,7 @@ Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
     String activation_type = info[5].As<Napi::String>().Utf8Value();
     String modelID = info[6].As<Napi::String>().Utf8Value();
     String layerID = info[7].As<Napi::String>().Utf8Value();
+    bool returnSequence = info[8].IsUndefined() ? true : info[8].As<Napi::Boolean>().Value();
 
     auto& gpu = GpuContext::instance();
     cl_command_queue queue = gpu.queue();
@@ -196,10 +197,12 @@ Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
     int featureSize = weightShape[0];
     int units = weightShape[1];
     int finalOutputSize = units * seqLen;
+    // Returned buffers only hold the last timestep when returnSequence is false.
+    int returnedOutputSize = returnSequence ? finalOutputSize : units;
 
 
-    Float32Array z_values = getOrCreateBuffer(env, modelID, layerID+"_positional_dense_z_values", finalOutputSize);
-    Float32Array activated_output = getOrCreateBuffer(env, modelID, layerID+"_positional_dense_activated_output", finalOutputSize);
+    Float32Array z_values = getOrCreateBuffer(env, modelID, layerID+"_positional_dense_z_values", returnedOutputSize);
+    Float32Array activated_output = getOrCreateBuffer(env, modelID, layerID+"_positional_dense_activated_output", returnedOutputSize);
 
     cl_mem input_vector = gpu.getOrCreate_Input(modelID, layerID, static_cast<size_t>(inputSize));
     clEnqueueWriteBuffer(queue, input_vector, CL_FALSE, 0, sizeof(float) * inputSize, input_array.Data(), 0, nullptr, nullptr);
@@ -228,8 +231,10 @@ Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
         CopyPositionDenseStepToSequence(queue, z_t, o_t, all_z_values, all_activated_output, outputOffset, units);
     }
 
-    clEnqueueReadBuffer(queue, all_z_values, CL_FALSE, 0, sizeof(float) * finalOutputSize, z_values.Data(), 0, nullptr, nullptr);
-    clEnqueueReadBuffer(queue, all_activated_output, CL_TRUE, 0, sizeof(float) * finalOutputSize, activated_output.Data(), 0, nullptr, nullptr);
+    // Internal GPU sequences always keep every timestep for backward. Read either all or just the last timestep.
+    const size_t readOffset = returnSequence ? 0 : sizeof(float) * (finalOutputSize - units);
+    clEnqueueReadBuffer(queue, all_z_values, CL_FALSE, readOffset, sizeof(float) * returnedOutputSize, z_values.Data(), 0, nullptr, nullptr);
+    clEnqueueReadBuffer(queue, all_activated_output, CL_TRUE, readOffset, sizeof(float) * returnedOutputSize, activated_output.Data(), 0, nullptr, nullptr);
 
     Object output = Object::New(env);
     output.Set("activatedOutput", activated_output);
@@ -246,6 +251,7 @@ Napi::Value positionalDenseForward_CPU(const Napi::CallbackInfo& info) {
     IntArray weightShape = Vectorize(info[3].As<Napi::Array>());
     int seqLen = info[4].As<Napi::Number>().Int32Value();
     String activation_type = info[5].As<Napi::String>().Utf8Value();
+    bool returnSequence = info[8].IsUndefined() ? true : info[8].As<Napi::Boolean>().Value();
 
     ACTIVATION_MAP activations = {
         {"linear", LINEAR},
@@ -265,15 +271,16 @@ Napi::Value positionalDenseForward_CPU(const Napi::CallbackInfo& info) {
     Float32Array z_t = Float32Array::New(env, units);
     Float32Array o_t = Float32Array::New(env, units);
 
-    // final buffers
-    Float32Array activatedOutput = Float32Array::New(env, seqLen * units);
-    Float32Array z_values = Float32Array::New(env, seqLen * units);
+    // final buffers hold the whole sequence or only the last timestep
+    int returnedOutputSize = returnSequence ? seqLen * units : units;
+    Float32Array activatedOutput = Float32Array::New(env, returnedOutputSize);
+    Float32Array z_values = Float32Array::New(env, returnedOutputSize);
 
     // positional dense process input feature per timestep unlike classic dense that takes the whole input vector and projects them to weight matrix
     #pragma omp parallel for
     for (int t = 0; t < seqLen; t++) {
         int start_offset = t * featureSize;
-        int output_offset = t * units;
+        int output_offset = returnSequence ? t * units : (t == seqLen - 1 ? 0 : -1);
         
         float* input = subarray(env, input_array, start_offset, start_offset + featureSize).Data();
 
@@ -283,9 +290,11 @@ Napi::Value positionalDenseForward_CPU(const Napi::CallbackInfo& info) {
         // run activation output
         activations[activation_type](z_t, o_t);
 
-        // write to final output buffers
-        writeToBuffer(env, z_t, z_values, output_offset);
-        writeToBuffer(env, o_t, activatedOutput, output_offset);
+        // when returnSequence is false, only the last timestep is kept
+        if (output_offset >= 0) {
+            writeToBuffer(env, z_t, z_values, output_offset);
+            writeToBuffer(env, o_t, activatedOutput, output_offset);
+        }
 
     }
 
@@ -311,11 +320,13 @@ Napi::Value PositionDenseBackward_GPU(const Napi::CallbackInfo& info) {
     bool deltaAlreadyIncludesActivationDerivative = info[10].As<Napi::Boolean>().Value();
     String modelID = info[11].As<Napi::String>().Utf8Value();
     String layerID = info[12].As<Napi::String>().Utf8Value();
+    bool returnSequence = info[13].IsUndefined() ? true : info[13].As<Napi::Boolean>().Value();
 
     int featureSize = weightShape[0];
     int units = weightShape[1];
     int finalDeltaSize = featureSize * seqLen;
-    int sequenceStateSize = units * seqLen;
+    // The incoming delta has the full sequence length unless only the last timestep was returned.
+    int sequenceStateSize = returnSequence ? units * seqLen : units;
 
     auto& gpu = GpuContext::instance();
     cl_command_queue queue = gpu.queue();
@@ -354,12 +365,18 @@ Napi::Value PositionDenseBackward_GPU(const Napi::CallbackInfo& info) {
     const float* probabilities = layerOutput_array.Data();
     const float* incomingDeltas = delta.Data();
 
+    // When only the last timestep is returned, only that timestep gets an upstream gradient.
+    const int steps = returnSequence ? seqLen : 1;
     #pragma omp parallel for
-    for (int t = 0; t < seqLen; t++) {
+    for (int step = 0; step < steps; step++) {
+        const int t = returnSequence ? step : seqLen - 1;
         const int inputOffset = t * featureSize;
+        // GPU cached z/output sequences always hold every timestep.
         const int outputOffset = t * units;
+        // Incoming delta and layerOutput are trimmed to the last timestep when returnSequence is false.
+        const int deltaOffset = returnSequence ? outputOffset : 0;
 
-        CopyPositionDenseStep(queue, incomingDelta, incomingDeltaStep, outputOffset, units);
+        CopyPositionDenseStep(queue, incomingDelta, incomingDeltaStep, deltaOffset, units);
         CopyPositionDenseStep(queue, inputSequence, inputStep, inputOffset, featureSize);
 
         if (deltaAlreadyIncludesActivationDerivative) {
@@ -367,8 +384,8 @@ Napi::Value PositionDenseBackward_GPU(const Napi::CallbackInfo& info) {
             clEnqueueCopyBuffer(queue, incomingDeltaStep, activationDeltaStep, 0, 0, sizeof(float) * units, 0, nullptr, nullptr);
         } else if (activation_type == "softmax") {
             // softmax couples all units, so its dot product is reduced on the host
-            const float* timestepProbabilities = probabilities + outputOffset;
-            const float* timestepDelta = incomingDeltas + outputOffset;
+            const float* timestepProbabilities = probabilities + deltaOffset;
+            const float* timestepDelta = incomingDeltas + deltaOffset;
 
             float dotProduct = 0.0f;
             for (int j = 0; j < units; j++) {
@@ -415,6 +432,7 @@ Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
     int seqLen = info[8].As<Napi::Number>().Int32Value();
     String activation_type = info[9].As<Napi::String>().Utf8Value();
     bool deltaAlreadyIncludesActivationDerivative = info[10].As<Napi::Boolean>().Value();
+    bool returnSequence = info[13].IsUndefined() ? true : info[13].As<Napi::Boolean>().Value();
 
 
     int featureSize = weightShape[0];
@@ -434,9 +452,12 @@ Napi::Value positionalDenseBackward_CPU(const Napi::CallbackInfo& info) {
 
     Float32Array finalDelta = Float32Array::New(env, featureSize * seqLen);
 
+    // When only the last timestep is returned, cached z/output/delta have length `units`.
+    const int steps = returnSequence ? seqLen : 1;
     #pragma omp parallel for
-    for (int t = 0; t < seqLen; t++) {
-        int o_offset = t * units;
+    for (int step = 0; step < steps; step++) {
+        int t = returnSequence ? step : seqLen - 1;
+        int o_offset = returnSequence ? t * units : 0;
         int i_offset = t * featureSize;
 
         // this is for running a derivative activation. DSoftmax needs 2 arrays which are the incoming delta layer's activated output
