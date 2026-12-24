@@ -97,7 +97,7 @@ Napi::Value CoreSimpleAttention_GPU(const Napi::CallbackInfo& info) {
     cl_mem outputBuffer = gpu.getOrCreate_ActivationOutput(modelID, layerID+"_simple_attnetion_output", static_cast<size_t>(size));
     cl_mem S =  gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_S", static_cast<size_t>(S_size));
     cl_mem input = gpu.getOrCreate_Input(modelID, layerID, static_cast<size_t>(size)); // cache input for gradient accumulation
-    clEnqueueWriteBuffer(queue, input, CL_FALSE, 0, sizeof(float) * inputSize, inputTensor.Data(), 0, nullptr, nullptr);
+    clEnqueueWriteBuffer(queue, input, CL_FALSE, 0, sizeof(float) * size, inputTensor.Data(), 0, nullptr, nullptr);
 
     // project to QKV
     clSetKernelArg(projectToQKV_kernel, 0, sizeof(cl_mem), &input);
