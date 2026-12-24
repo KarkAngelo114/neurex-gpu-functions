@@ -6,6 +6,8 @@
 #include <algorithm>
 #include "math-modules/exports.h"
 #include "global_activations/global_activations.h"
+#include "gpu/gpu_context.h"
+#include "globals/globals.h"
 
 using Float32Array = Napi::Float32Array;
 using String = std::string;
@@ -38,6 +40,164 @@ static void softmax(const float* input, int length, float* output) {
     for (int i = 0; i < length; i++) {
         output[i] /= sum;
     }
+}
+
+Napi::Value CoreSimpleAttention_GPU(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    
+    Float32Array inputTensor = info[0].As<Napi::Float32Array>();
+    int embedDim = info[3].As<Napi::Number>().Int32Value();
+    int seqLen = info[4].As<Napi::Number>().Int32Value();
+    float dkRoot = info[5].As<Napi::Number>().FloatValue();
+    bool useCausalMasking = info[6].As<Napi::Boolean>().Value();
+    String modelID = info[7].As<Napi::String>().Utf8Value();
+    String layerID = info[8].As<Napi::String>().Utf8Value();
+
+    auto& gpu = GpuContext::instance();
+    cl_context context = gpu.context();
+    cl_command_queue queue = gpu.queue();
+    cl_kernel projectToQKV_kernel = gpu.kernel("projectQKV");
+    cl_kernel transposed_kernel = gpu.kernel("tranpose2D");
+    cl_kernel scale_dot_product_kernel = gpu.kernel("scaleDotProduct");
+    cl_kernel softmaxKernel = gpu.kernel("applySoftmax");
+    cl_kernel finalDotProduct = gpu.kernel("simple_attention_DotProduct");
+
+    cl_device_id device = nullptr;
+    cl_int status = clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(device), &device, nullptr);
+
+    size_t deviceMaxWorkGroup = 0;
+    size_t kernelMaxWorkGroup = 0;
+
+    if (status == CL_SUCCESS) {
+        status = clGetDeviceInfo(device, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(deviceMaxWorkGroup), &deviceMaxWorkGroup, nullptr);
+    }
+
+    if (status == CL_SUCCESS) {
+        status = clGetKernelWorkGroupInfo(softmaxKernel, device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kernelMaxWorkGroup), &kernelMaxWorkGroup, nullptr);
+    }
+
+    if (status != CL_SUCCESS) {
+        Napi::Error::New(env, "Failed to query OpenCL work-group limits").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    cl_mem weights = gpu.getWeights(modelID, layerID);
+    cl_mem biases = gpu.getBiases(modelID, layerID);
+
+    int size = seqLen * embedDim;
+    int S_size = seqLen * seqLen;
+
+    Float32Array output = getOrCreateBuffer(env, modelID, layerID, size);
+
+    // cacheable buffers (can be used for backprop, or used in this function)
+    cl_mem Q = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_Q", static_cast<size_t>(size));
+    cl_mem K = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_K", static_cast<size_t>(size));
+    cl_mem transposed_K = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_K_transposed", static_cast<size_t>(size));
+    cl_mem V = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_V", static_cast<size_t>(size));
+    cl_mem outputBuffer = gpu.getOrCreate_ActivationOutput(modelID, layerID+"_simple_attnetion_output", static_cast<size_t>(size));
+    cl_mem S =  gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_S", static_cast<size_t>(S_size));
+    cl_mem input = gpu.getOrCreate_Input(modelID, layerID, static_cast<size_t>(size)); // cache input for gradient accumulation
+    clEnqueueWriteBuffer(queue, input, CL_FALSE, 0, sizeof(float) * inputSize, inputTensor.Data(), 0, nullptr, nullptr);
+
+    // project to QKV
+    clSetKernelArg(projectToQKV_kernel, 0, sizeof(cl_mem), &input);
+    clSetKernelArg(projectToQKV_kernel, 1, sizeof(cl_mem), &weights);
+    clSetKernelArg(projectToQKV_kernel, 2, sizeof(cl_mem), &biases);
+    clSetKernelArg(projectToQKV_kernel, 3, sizeof(cl_mem), &Q);
+    clSetKernelArg(projectToQKV_kernel, 4, sizeof(cl_mem), &K);
+    clSetKernelArg(projectToQKV_kernel, 5, sizeof(cl_mem), &V);
+    clSetKernelArg(projectToQKV_kernel, 6, sizeof(int), &seqLen);
+    clSetKernelArg(projectToQKV_kernel, 7, sizeof(int), &embedDim);
+
+    size_t global_size[2] = {
+        (size_t)seqLen,
+        (size_t)embedDim
+    }
+
+    clEnqueueNDRangeKernel(queue, projectToQKV_kernel, 2, nullptr, global_size, nullptr, 0, nullptr, nullptr);
+
+    // tranpose K
+    clSetKernelArg(transposed_kernel, 0, sizeof(cl_mem), &K);
+    clSetKernelArg(transposed_kernel, 1, sizeof(cl_mem), &transposed_K);
+    clSetKernelArg(transposed_kernel, 2, sizeof(int), &seqLen);
+    clSetKernelArg(transposed_kernel, 3, sizeof(int), &embedDim);
+
+    clEnqueueNDRangeKernel(queue, transposed_kernel, 2, nullptr, global_size, nullptr, 0, nullptr, nullptr);
+
+    // run scale-dot-product
+    clSetKernelArg(scale_dot_product_kernel, 0, sizeof(cl_mem), &Q);
+    clSetKernelArg(scale_dot_product_kernel, 1, sizeof(cl_mem), &transposed_K);
+    clSetKernelArg(scale_dot_product_kernel, 2, sizeof(cl_mem), &S);
+    clSetKernelArg(scale_dot_product_kernel, 3, sizeof(float), &dkRoot);
+    clSetKernelArg(scale_dot_product_kernel, 4, sizeof(int), &seqLen);
+    clSetKernelArg(scale_dot_product_kernel, 5, sizeof(int), &embedDim);
+
+    size_t seqLen_by_seqLen_size[2] = {
+        (size_t)seqLen,
+        (size_t)seqLen
+    }
+
+    clEnqueueNDRangeKernel(queue, scale_dot_product_kernel, 2, nullptr, seqLen_by_seqLen_size, nullptr, 0, nullptr, nullptr);
+
+    // apply causal mask if enable
+    if (useCausalMasking) {
+        cl_kernel causalMaskKernel = gpu.kernel("applyCausalMask");
+        float causalVal = -1e8f;
+
+        clSetKernelArg(causalMaskKernel, 0, sizeof(cl_mem), &S);
+        clSetKernelArg(causalMaskKernel, 1, sizeof(int), &seqLen);
+        clSetKernelArg(causalMaskKernel, 2, sizeof(float), &causalVal);
+
+        clEnqueueNDRangeKernel(queue, causalMaskKernel, 2, nullptr, seqLen_by_seqLen_size, nullptr, 0, nullptr, nullptr);
+    }
+
+    size_t limit = std::min({
+        static_cast<size_t>(seqLen),
+        deviceMaxWorkGroup,
+        kernelMaxWorkGroup,
+        size_t{256}
+    });
+
+    size_t localSize = 1;
+    while (localSize <= limit / 2) {
+        localSize *= 2;
+    }
+
+    // apply softmax per scores
+    clSetKernelArg(softmaxKernel, 0, sizeof(cl_mem), &S);
+    clSetKernelArg(softmaxKernel, 1, sizeof(int), &seqLen);
+    clSetKernelArg(softmaxKernel, 2, localSize * sizeof(float), nullptr);
+
+    size_t globalSize[1] = { 
+        localSize * static_cast<size_t>(seqLen) 
+    };
+
+    size_t localSizeArray[1] = { 
+        localSize 
+    };
+
+    clEnqueueNDRangeKernel(queue, softmaxKernel, 1, nullptr, globalSize, localSizeArray, 0, nullptr, nullptr );
+
+    // perform dot product with weighted V and softmax probability scores for the final output
+    clSetKernelArg(finalDotProduct, 0, sizeof(cl_mem), &V);
+    clSetKernelArg(finalDotProduct, 1, sizeof(cl_mem), &S);
+    clSetKernelArg(finalDotProduct, 2, sizeof(cl_mem), &outputBuffer);
+    clSetKernelArg(finalDotProduct, 3, sizeof(int), &seqLen);
+    clSetKernelArg(finalDotProduct, 4, sizeof(int), &embedDim);
+
+    clEnqueueNDRangeKernel(queue, finalDotProduct, 2, nullptr, global_size, nullptr, 0, nullptr, nullptr);
+
+    // read the final output
+    clEnqueueReadBuffer(queue, outputBuffer, CL_TRUE, 0, sizeof(float) * size, output.Data(), 0, nullptr, nullptr);
+
+    // return only the final output. Q, K, V, and S are stored on the GPU size
+    Object result = Object::New(env);
+    result.Set("Q", env.Undefined());
+    result.Set("K", env.Undefined());
+    result.Set("V", env.Undefined());
+    result.Set("S", env.Undefined());
+    result.Set("output", output);
+    return result;
 }
 
 Napi::Value CoreSimpleAttention_CPU(const Napi::CallbackInfo& info) {
@@ -124,7 +284,6 @@ Napi::Value CoreSimpleAttention_CPU(const Napi::CallbackInfo& info) {
 
     
     Object result = Object::New(env);
-    result.Set("X", inputTensor);
     result.Set("Q", Q);
     result.Set("K", K);
     result.Set("V", V);
@@ -313,6 +472,7 @@ Napi::Value CoreSimpleAttentionBackward_CPU(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value SimpleAttention_wrapper(const Napi::CallbackInfo& info) {
+    if (getComputeBackendType() == "opencl") return CoreSimpleAttention_GPU(info);
     return CoreSimpleAttention_CPU(info);
 }
 

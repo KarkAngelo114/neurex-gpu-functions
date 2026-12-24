@@ -62,22 +62,17 @@ static std::vector<kernelDef> kernel_Definitions = {
     {"transConv.cl", "transConvBackward"},
     {"accumulateConvWeightandBiasGrads.cl", "accumulateTransConvWeightAndBiasGrads"},
     {"encoding.cl", "spe"},
-    {"attention.cl", "attention_project"},
-    {"attention.cl", "attention_scores"},
-    {"attention.cl", "attention_softmax"},
-    {"attention.cl", "attention_context"},
-    {"attention.cl", "attention_backward_dmha"},
-    {"attention.cl", "attention_backward_dsoftmax"},
-    {"attention.cl", "attention_backward_dv"},
-    {"attention.cl", "attention_backward_dq"},
-    {"attention.cl", "attention_backward_dk"},
-    {"attention.cl", "attention_backward_dx"},
-    {"attention.cl", "accumulate_attention_weight_and_bias_grads"},
     {"gamma_and_beta_grads.cl", "accumulate_gamma_beta_grads"},
     {"recurrent.cl", "recurrent_step"},
     {"recurrent.cl", "recurrent_delta"},
     {"recurrent.cl", "recurrent_input_gradient"},
     {"recurrent.cl", "recurrent_hidden_gradient"},
+    {"attention.cl", "projectQKV"},
+    {"attention.cl", "transpose2D"},
+    {"attention.cl", "scaleDotProduct"},
+    {"attention.cl", "applyCausalMask"},
+    {"attention.cl", "applySoftmax"},
+    {"attention.cl", "simple_attention_DotProduct"}
 };
 
 
