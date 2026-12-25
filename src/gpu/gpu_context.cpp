@@ -72,7 +72,10 @@ static std::vector<kernelDef> kernel_Definitions = {
     {"attention.cl", "scaleDotProduct"},
     {"attention.cl", "applyCausalMask"},
     {"attention.cl", "applySoftmax"},
-    {"attention.cl", "simple_attention_DotProduct"}
+    {"attention.cl", "batchedDotProduct"},
+    {"attention.cl", "softmaxBackward"},
+    {"attention.cl", "simple_attention_input_gradient"},
+    {"attention.cl", "simple_attention_accumulate_projection_grads"}
 };
 
 

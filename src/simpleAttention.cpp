@@ -57,10 +57,10 @@ Napi::Value CoreSimpleAttention_GPU(const Napi::CallbackInfo& info) {
     cl_context context = gpu.context();
     cl_command_queue queue = gpu.queue();
     cl_kernel projectToQKV_kernel = gpu.kernel("projectQKV");
-    cl_kernel transposed_kernel = gpu.kernel("tranpose2D");
+    cl_kernel transposed_kernel = gpu.kernel("transpose2D");
     cl_kernel scale_dot_product_kernel = gpu.kernel("scaleDotProduct");
     cl_kernel softmaxKernel = gpu.kernel("applySoftmax");
-    cl_kernel finalDotProduct = gpu.kernel("simple_attention_DotProduct");
+    cl_kernel finalDotProduct = gpu.kernel("batchedDotProduct");
 
     cl_device_id device = nullptr;
     cl_int status = clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(device), &device, nullptr);
@@ -92,8 +92,8 @@ Napi::Value CoreSimpleAttention_GPU(const Napi::CallbackInfo& info) {
     // cacheable buffers (can be used for backprop, or used in this function)
     cl_mem Q = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_Q", static_cast<size_t>(size));
     cl_mem K = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_K", static_cast<size_t>(size));
-    cl_mem transposed_K = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_K_transposed", static_cast<size_t>(size));
     cl_mem V = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_V", static_cast<size_t>(size));
+    cl_mem transposed_K = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_K_transposed", static_cast<size_t>(size));
     cl_mem outputBuffer = gpu.getOrCreate_ActivationOutput(modelID, layerID+"_simple_attnetion_output", static_cast<size_t>(size));
     cl_mem S =  gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_simple_attnetion_S", static_cast<size_t>(S_size));
     cl_mem input = gpu.getOrCreate_Input(modelID, layerID, static_cast<size_t>(size)); // cache input for gradient accumulation
@@ -182,8 +182,9 @@ Napi::Value CoreSimpleAttention_GPU(const Napi::CallbackInfo& info) {
     clSetKernelArg(finalDotProduct, 0, sizeof(cl_mem), &V);
     clSetKernelArg(finalDotProduct, 1, sizeof(cl_mem), &S);
     clSetKernelArg(finalDotProduct, 2, sizeof(cl_mem), &outputBuffer);
-    clSetKernelArg(finalDotProduct, 3, sizeof(int), &seqLen);
-    clSetKernelArg(finalDotProduct, 4, sizeof(int), &embedDim);
+    clSetKernelArg(finalDotProduct, 3, sizeof(int), &seqLen);   // rows
+    clSetKernelArg(finalDotProduct, 4, sizeof(int), &seqLen);   // inputSize
+    clSetKernelArg(finalDotProduct, 5, sizeof(int), &embedDim); // outputSize
 
     clEnqueueNDRangeKernel(queue, finalDotProduct, 2, nullptr, global_size, nullptr, 0, nullptr, nullptr);
 
@@ -292,6 +293,200 @@ Napi::Value CoreSimpleAttention_CPU(const Napi::CallbackInfo& info) {
     return result;
 }
 
+Napi::Value CoreSimpleAttentionBackward_GPU(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    Float32Array incomingDelta = info[0].As<Napi::Float32Array>();
+    int embedDim = info[9].As<Napi::Number>().Int32Value();
+    int seqLen = info[10].As<Napi::Number>().Int32Value();
+    float dkRoot = info[11].As<Napi::Number>().FloatValue();
+    bool useCausalMasking = info[12].As<Napi::Boolean>().Value();
+    String modelID = info[13].As<Napi::String>().Utf8Value();
+    String layerID = info[14].As<Napi::String>().Utf8Value();
+
+    const int size = seqLen * embedDim;
+    const int S_size = seqLen * seqLen;
+
+    auto& gpu = GpuContext::instance();
+    cl_command_queue queue = gpu.queue();
+    cl_kernel transposeKernel = gpu.kernel("transpose2D");
+    cl_kernel batchedDotProductKernel = gpu.kernel("batchedDotProduct");
+    cl_kernel softmaxBackwardKernel = gpu.kernel("softmaxBackward");
+    cl_kernel inputGradientKernel = gpu.kernel("simple_attention_input_gradient");
+    cl_kernel accumulateGradsKernel = gpu.kernel("simple_attention_accumulate_projection_grads");
+
+    // query OpenCL work-group limits for the row-wise softmax backward kernel
+    cl_device_id device = nullptr;
+    cl_int status = clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(device), &device, nullptr);
+
+    size_t deviceMaxWorkGroup = 0;
+    size_t kernelMaxWorkGroup = 0;
+
+    if (status == CL_SUCCESS) {
+        status = clGetDeviceInfo(device, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(deviceMaxWorkGroup), &deviceMaxWorkGroup, nullptr);
+    }
+
+    if (status == CL_SUCCESS) {
+        status = clGetKernelWorkGroupInfo(softmaxBackwardKernel, device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kernelMaxWorkGroup), &kernelMaxWorkGroup, nullptr);
+    }
+
+    if (status != CL_SUCCESS) {
+        Napi::Error::New(env, "Failed to query OpenCL work-group limits").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    // cached forward buffers
+    cl_mem weights = gpu.getWeights(modelID, layerID);
+    cl_mem layerInput = gpu.getInput(modelID, layerID);
+    cl_mem Q = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_Q", static_cast<size_t>(size));
+    cl_mem K = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_K", static_cast<size_t>(size));
+    cl_mem V = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_V", static_cast<size_t>(size));
+    cl_mem S = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_S", static_cast<size_t>(S_size));
+
+    // buffers reused by this backward pass
+    cl_mem delta = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_incoming_delta", static_cast<size_t>(size));
+    cl_mem transposedV = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_V_transposed", static_cast<size_t>(size));
+    cl_mem transposedS = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_S_transposed", static_cast<size_t>(S_size));
+    cl_mem dS = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_dS", static_cast<size_t>(S_size));
+    cl_mem dV = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_dV", static_cast<size_t>(size));
+    cl_mem dScores = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_dScores", static_cast<size_t>(S_size));
+    cl_mem transposedDScores = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_dScores_transposed", static_cast<size_t>(S_size));
+    cl_mem dQ = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_dQ", static_cast<size_t>(size));
+    cl_mem dK = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_dK", static_cast<size_t>(size));
+    cl_mem dXBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_DX", static_cast<size_t>(size));
+    cl_mem weightGradsBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_weight_grads", weightGrads.ElementLength());
+    cl_mem biasGradsBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_bias_grads", biasGrads.ElementLength());
+
+    const size_t weightGradsBytes = sizeof(float) * weightGrads.ElementLength();
+    const size_t biasGradsBytes = sizeof(float) * biasGrads.ElementLength();
+
+    // upload the incoming gradient and the existing accumulators
+    clEnqueueWriteBuffer(queue, delta, CL_FALSE, 0, sizeof(float) * incomingDelta.ElementLength(), incomingDelta.Data(), 0, nullptr, nullptr);
+
+    size_t seqByEmbedSize[2] = { static_cast<size_t>(seqLen), static_cast<size_t>(embedDim) };
+    size_t seqBySeqSize[2] = { static_cast<size_t>(seqLen), static_cast<size_t>(seqLen) };
+
+    // 1. transpose V and S
+    clSetKernelArg(transposeKernel, 0, sizeof(cl_mem), &V);
+    clSetKernelArg(transposeKernel, 1, sizeof(cl_mem), &transposedV);
+    clSetKernelArg(transposeKernel, 2, sizeof(int), &seqLen);
+    clSetKernelArg(transposeKernel, 3, sizeof(int), &embedDim);
+    clEnqueueNDRangeKernel(queue, transposeKernel, 2, nullptr, seqByEmbedSize, nullptr, 0, nullptr, nullptr);
+
+    clSetKernelArg(transposeKernel, 0, sizeof(cl_mem), &S);
+    clSetKernelArg(transposeKernel, 1, sizeof(cl_mem), &transposedS);
+    clSetKernelArg(transposeKernel, 2, sizeof(int), &seqLen);
+    clSetKernelArg(transposeKernel, 3, sizeof(int), &seqLen);
+    clEnqueueNDRangeKernel(queue, transposeKernel, 2, nullptr, seqBySeqSize, nullptr, 0, nullptr, nullptr);
+
+    // 2. dS = incomingDelta * V^T so dS[t][s] = dot(incomingDelta[t], V[s])
+    // x = delta [seqLen, embedDim], mat = transposedV [embedDim, seqLen]
+    int embedInputSize = embedDim;
+    int seqInputSize = seqLen;
+    clSetKernelArg(batchedDotProductKernel, 0, sizeof(cl_mem), &transposedV);
+    clSetKernelArg(batchedDotProductKernel, 1, sizeof(cl_mem), &delta);
+    clSetKernelArg(batchedDotProductKernel, 2, sizeof(cl_mem), &dS);
+    clSetKernelArg(batchedDotProductKernel, 3, sizeof(int), &seqLen);
+    clSetKernelArg(batchedDotProductKernel, 4, sizeof(int), &embedInputSize);
+    clSetKernelArg(batchedDotProductKernel, 5, sizeof(int), &seqInputSize);
+    clEnqueueNDRangeKernel(queue, batchedDotProductKernel, 2, nullptr, seqBySeqSize, nullptr, 0, nullptr, nullptr);
+
+    // 3. dV = S^T * incomingDelta
+    // x = transposedS [seqLen, seqLen], mat = delta [seqLen, embedDim]
+    clSetKernelArg(batchedDotProductKernel, 0, sizeof(cl_mem), &delta);
+    clSetKernelArg(batchedDotProductKernel, 1, sizeof(cl_mem), &transposedS);
+    clSetKernelArg(batchedDotProductKernel, 2, sizeof(cl_mem), &dV);
+    clSetKernelArg(batchedDotProductKernel, 3, sizeof(int), &seqLen);
+    clSetKernelArg(batchedDotProductKernel, 4, sizeof(int), &seqInputSize);
+    clSetKernelArg(batchedDotProductKernel, 5, sizeof(int), &embedDim);
+    clEnqueueNDRangeKernel(queue, batchedDotProductKernel, 2, nullptr, seqByEmbedSize, nullptr, 0, nullptr, nullptr);
+
+    // 4. softmax backward, then scale by 1/dkRoot
+    size_t limit = std::min({
+        static_cast<size_t>(seqLen),
+        deviceMaxWorkGroup,
+        kernelMaxWorkGroup,
+        size_t{256}
+    });
+
+    size_t localSize = 1;
+    while (localSize <= limit / 2) {
+        localSize *= 2;
+    }
+
+    int causalMaskFlag = useCausalMasking ? 1 : 0;
+    clSetKernelArg(softmaxBackwardKernel, 0, sizeof(cl_mem), &S);
+    clSetKernelArg(softmaxBackwardKernel, 1, sizeof(cl_mem), &dS);
+    clSetKernelArg(softmaxBackwardKernel, 2, sizeof(cl_mem), &dScores);
+    clSetKernelArg(softmaxBackwardKernel, 3, sizeof(int), &seqLen);
+    clSetKernelArg(softmaxBackwardKernel, 4, sizeof(int), &seqLen);
+    clSetKernelArg(softmaxBackwardKernel, 5, sizeof(float), &dkRoot);
+    clSetKernelArg(softmaxBackwardKernel, 6, sizeof(int), &causalMaskFlag);
+    clSetKernelArg(softmaxBackwardKernel, 7, localSize * sizeof(float), nullptr);
+
+    size_t softmaxGlobalSize[1] = { localSize * static_cast<size_t>(seqLen) };
+    size_t softmaxLocalSize[1] = { localSize };
+    clEnqueueNDRangeKernel(queue, softmaxBackwardKernel, 1, nullptr, softmaxGlobalSize, softmaxLocalSize, 0, nullptr, nullptr);
+
+    // 5. dQ = dScores * K
+    // x = dScores [seqLen, seqLen], mat = K [seqLen, embedDim]
+    clSetKernelArg(batchedDotProductKernel, 0, sizeof(cl_mem), &K);
+    clSetKernelArg(batchedDotProductKernel, 1, sizeof(cl_mem), &dScores);
+    clSetKernelArg(batchedDotProductKernel, 2, sizeof(cl_mem), &dQ);
+    clSetKernelArg(batchedDotProductKernel, 3, sizeof(int), &seqLen);
+    clSetKernelArg(batchedDotProductKernel, 4, sizeof(int), &seqInputSize);
+    clSetKernelArg(batchedDotProductKernel, 5, sizeof(int), &embedDim);
+    clEnqueueNDRangeKernel(queue, batchedDotProductKernel, 2, nullptr, seqByEmbedSize, nullptr, 0, nullptr, nullptr);
+
+    // 6. dK = dScores^T * Q
+    clSetKernelArg(transposeKernel, 0, sizeof(cl_mem), &dScores);
+    clSetKernelArg(transposeKernel, 1, sizeof(cl_mem), &transposedDScores);
+    clSetKernelArg(transposeKernel, 2, sizeof(int), &seqLen);
+    clSetKernelArg(transposeKernel, 3, sizeof(int), &seqLen);
+    clEnqueueNDRangeKernel(queue, transposeKernel, 2, nullptr, seqBySeqSize, nullptr, 0, nullptr, nullptr);
+
+    clSetKernelArg(batchedDotProductKernel, 0, sizeof(cl_mem), &Q);
+    clSetKernelArg(batchedDotProductKernel, 1, sizeof(cl_mem), &transposedDScores);
+    clSetKernelArg(batchedDotProductKernel, 2, sizeof(cl_mem), &dK);
+    clSetKernelArg(batchedDotProductKernel, 3, sizeof(int), &seqLen);
+    clSetKernelArg(batchedDotProductKernel, 4, sizeof(int), &seqInputSize);
+    clSetKernelArg(batchedDotProductKernel, 5, sizeof(int), &embedDim);
+    clEnqueueNDRangeKernel(queue, batchedDotProductKernel, 2, nullptr, seqByEmbedSize, nullptr, 0, nullptr, nullptr);
+
+    // 7. dX = dQ * Q_w^T + dK * K_w^T + dV * V_w^T
+    clSetKernelArg(inputGradientKernel, 0, sizeof(cl_mem), &dQ);
+    clSetKernelArg(inputGradientKernel, 1, sizeof(cl_mem), &dK);
+    clSetKernelArg(inputGradientKernel, 2, sizeof(cl_mem), &dV);
+    clSetKernelArg(inputGradientKernel, 3, sizeof(cl_mem), &weights);
+    clSetKernelArg(inputGradientKernel, 4, sizeof(cl_mem), &dXBuffer);
+    clSetKernelArg(inputGradientKernel, 5, sizeof(int), &seqLen);
+    clSetKernelArg(inputGradientKernel, 6, sizeof(int), &embedDim);
+    clEnqueueNDRangeKernel(queue, inputGradientKernel, 2, nullptr, seqByEmbedSize, nullptr, 0, nullptr, nullptr);
+
+    // 8. accumulate QKV projection weight and bias gradients
+    clSetKernelArg(accumulateGradsKernel, 0, sizeof(cl_mem), &layerInput);
+    clSetKernelArg(accumulateGradsKernel, 1, sizeof(cl_mem), &dQ);
+    clSetKernelArg(accumulateGradsKernel, 2, sizeof(cl_mem), &dK);
+    clSetKernelArg(accumulateGradsKernel, 3, sizeof(cl_mem), &dV);
+    clSetKernelArg(accumulateGradsKernel, 4, sizeof(cl_mem), &weightGradsBuffer);
+    clSetKernelArg(accumulateGradsKernel, 5, sizeof(cl_mem), &biasGradsBuffer);
+    clSetKernelArg(accumulateGradsKernel, 6, sizeof(int), &seqLen);
+    clSetKernelArg(accumulateGradsKernel, 7, sizeof(int), &embedDim);
+
+    size_t embedByEmbedSize[2] = { static_cast<size_t>(embedDim), static_cast<size_t>(embedDim) };
+    clEnqueueNDRangeKernel(queue, accumulateGradsKernel, 2, nullptr, embedByEmbedSize, nullptr, 0, nullptr, nullptr);
+
+    // read back the input gradient and the updated gradient accumulators
+    Float32Array dX = Float32Array::New(env, size);
+    clEnqueueReadBuffer(queue, dXBuffer, CL_TRUE, 0, sizeof(float) * size, dX.Data(), 0, nullptr, nullptr);
+
+    Object result = Object::New(env);
+    result.Set("delta", dX);
+    result.Set("weightGrads", env.Undefined());
+    result.Set("biasGrads", env.Undefined());
+    return result;
+}
+
 Napi::Value CoreSimpleAttentionBackward_CPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
@@ -332,11 +527,15 @@ Napi::Value CoreSimpleAttentionBackward_CPU(const Napi::CallbackInfo& info) {
 
     Float32Array transposedV = Float32Array::New(env, seqLen * embedDim);
     Float32Array dS = Float32Array::New(env, seqLen * seqLen);
+
+    // transposed V
     transpose2D(v, seqLen, embedDim, transposedV.Data());
 
+    // run dot product using transposed V and incoming delta per t to get dS
     #pragma omp parallel for
     for (int t = 0; t < seqLen; t++) {
-        dotProduct(incomingDelta.Data() + t * embedDim,
+        dotProduct(
+            incomingDelta.Data() + t * embedDim,
             transposedV.Data(),
             dS.Data() + t * seqLen,
             embedDim,
@@ -477,6 +676,7 @@ Napi::Value SimpleAttention_wrapper(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value SimpleAttentionBackward_Wrapper(const Napi::CallbackInfo& info) {
+    if (getComputeBackendType() == "opencl") return CoreSimpleAttentionBackward_GPU(info);
     return CoreSimpleAttentionBackward_CPU(info);
 }
 

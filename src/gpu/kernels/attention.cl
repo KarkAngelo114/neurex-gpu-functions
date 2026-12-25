@@ -75,7 +75,7 @@ __kernel void transpose2D(
     int c = get_global_id(1);
 
     if (r >= rows || c >= cols) return;
-    
+
     output[c * rows + r] = matrix[r * cols + c];
 
 }
@@ -166,23 +166,165 @@ __kernel void applySoftmax(
     }
 }
 
-__kernel void simple_attention_DotProduct(
-    __global const float* V,
-    __global const float* S,
+// Generic batched dot product. Reusable by forward and backward passes.
+// x has shape [rows, inputSize], mat has shape [inputSize, outputSize].
+// output[r * outputSize + o] = sum_i x[r * inputSize + i] * mat[i * outputSize + o]
+__kernel void batchedDotProduct(
+    __global const float* mat,
+    __global const float* x,
     __global float* output,
+    const int rows,
+    const int inputSize,
+    const int outputSize
+) {
+
+    int r = get_global_id(0);
+    int o = get_global_id(1);
+
+    if (r >= rows || o >= outputSize) return;
+
+    floatBuffer_ptr xRow = x + r * inputSize;
+    float sum = 0.0f;
+
+    for (int i = 0; i < inputSize; i++) {
+        sum += xRow[i] * mat[i * outputSize + o];
+    }
+
+    output[r * outputSize + o] = sum;
+}
+
+// Backward pass of row-wise softmax with optional causal masking.
+// scores holds the softmax probabilities. dScoresIn holds the gradient with respect
+// to the scaled scores. output[row][col] = scores[row][col] * (dScoresIn[row][col] - dot) / scale.
+// dot = sum_k scores[row][k] * dScoresIn[row][k]. Entries past the diagonal are zeroed
+// when causalMask is enabled.
+__kernel void softmaxBackward(
+    __global const float* scores,
+    __global const float* dScoresIn,
+    __global float* output,
+    const int rows,
+    const int cols,
+    const float scale,
+    const int causalMask,
+    __local float* scratch
+) {
+    int row = get_group_id(0);
+    int lane = get_local_id(0);
+    int laneCount = get_local_size(0);
+    int rowOffset = row * cols;
+    int validRow = row < rows;
+
+    float partial = 0.0f;
+    if (validRow) {
+        for (int col = lane; col < cols; col += laneCount) {
+            partial += scores[rowOffset + col] * dScoresIn[rowOffset + col];
+        }
+    }
+
+    scratch[lane] = partial;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int stride = laneCount / 2; stride > 0; stride >>= 1) {
+        if (lane < stride) {
+            scratch[lane] += scratch[lane + stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float rowDot = scratch[0];
+    if (validRow) {
+        for (int col = lane; col < cols; col += laneCount) {
+            float value = scores[rowOffset + col] * (dScoresIn[rowOffset + col] - rowDot) / scale;
+            if (causalMask && col > row) {
+                value = 0.0f;
+            }
+            output[rowOffset + col] = value;
+        }
+    }
+}
+
+// Projects the Q, K, and V gradients back onto the layer input.
+// weights has shape [Q_w | K_w | V_w], each block is embedDim x embedDim.
+// dX[t][i] = sum_j (Q_w[i][j] * dQ[t][j] + K_w[i][j] * dK[t][j] + V_w[i][j] * dV[t][j])
+__kernel void simple_attention_input_gradient(
+    __global const float* dQ,
+    __global const float* dK,
+    __global const float* dV,
+    __global const float* weights,
+    __global float* dX,
     const int seqLen,
     const int embedDim
 ) {
+    int t = get_global_id(0);
+    int i = get_global_id(1);
 
-    int s = get_global_id(0);
-    int e = get_global_id(1);
+    if (t >= seqLen || i >= embedDim) return;
 
-    if (s >= seqLen || e >= embedDim) return;
+    int matrixSize = embedDim * embedDim;
+    int weightRowOffset = i * embedDim;
+    int gradOffset = t * embedDim;
 
-    int scoreOffset = s * seqLen;
-    int outputOffset = s * embedDim;
+    float sum = 0.0f;
+    for (int j = 0; j < embedDim; j++) {
+        sum += weights[weightRowOffset + j] * dQ[gradOffset + j];
+        sum += weights[matrixSize + weightRowOffset + j] * dK[gradOffset + j];
+        sum += weights[matrixSize * 2 + weightRowOffset + j] * dV[gradOffset + j];
+    }
 
-    floatBuffer_ptr scoreRow = S + scoreOffset;
+    dX[gradOffset + i] = sum;
+}
 
-    output[outputOffset + e] = dotProduct(scoreRow, V, seqLen, embedDim, e);
+// Accumulates the Q, K, and V projection weight and bias gradients.
+// weightGrads has shape [Q_w | K_w | V_w], each block is embedDim x embedDim.
+// biasGrads has shape [Q_b | K_b | V_b], each block has embedDim values.
+__kernel void simple_attention_accumulate_projection_grads(
+    __global const float* layerInput,
+    __global const float* dQ,
+    __global const float* dK,
+    __global const float* dV,
+    __global float* weightGrads,
+    __global float* biasGrads,
+    const int seqLen,
+    const int embedDim
+) {
+    int i = get_global_id(0);
+    int j = get_global_id(1);
+
+    if (i >= embedDim || j >= embedDim) return;
+
+    int matrixSize = embedDim * embedDim;
+    int weightOffset = i * embedDim + j;
+
+    float qWeightGrad = 0.0f;
+    float kWeightGrad = 0.0f;
+    float vWeightGrad = 0.0f;
+    float qBiasGrad = 0.0f;
+    float kBiasGrad = 0.0f;
+    float vBiasGrad = 0.0f;
+
+    for (int t = 0; t < seqLen; t++) {
+        int rowOffset = t * embedDim;
+        float inputValue = layerInput[rowOffset + i];
+
+        qWeightGrad += inputValue * dQ[rowOffset + j];
+        kWeightGrad += inputValue * dK[rowOffset + j];
+        vWeightGrad += inputValue * dV[rowOffset + j];
+
+        // Only one column accumulates the bias gradients for each input feature.
+        if (j == 0) {
+            qBiasGrad += dQ[rowOffset + i];
+            kBiasGrad += dK[rowOffset + i];
+            vBiasGrad += dV[rowOffset + i];
+        }
+    }
+
+    weightGrads[weightOffset] += qWeightGrad;
+    weightGrads[matrixSize + weightOffset] += kWeightGrad;
+    weightGrads[matrixSize * 2 + weightOffset] += vWeightGrad;
+
+    if (j == 0) {
+        biasGrads[i] += qBiasGrad;
+        biasGrads[embedDim + i] += kBiasGrad;
+        biasGrads[embedDim * 2 + i] += vBiasGrad;
+    }
 }
