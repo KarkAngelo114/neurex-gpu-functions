@@ -75,7 +75,17 @@ static std::vector<kernelDef> kernel_Definitions = {
     {"attention.cl", "batchedDotProduct"},
     {"attention.cl", "softmaxBackward"},
     {"attention.cl", "simple_attention_input_gradient"},
-    {"attention.cl", "simple_attention_accumulate_projection_grads"}
+    {"attention.cl", "simple_attention_accumulate_projection_grads"},
+    {"attention.cl", "mhaScaleDotProduct"},
+    {"attention.cl", "mhaApplyCausalMask"},
+    {"attention.cl", "mhaAttentionOutput"},
+    {"attention.cl", "mhaOutputProjection"},
+    {"attention.cl", "mhaOutputDelta"},
+    {"attention.cl", "mhaScoreDelta"},
+    {"attention.cl", "mhaValueDelta"},
+    {"attention.cl", "mhaQueryDelta"},
+    {"attention.cl", "mhaKeyDelta"},
+    {"attention.cl", "mha_accumulate_output_projection_grads"}
 };
 
 
