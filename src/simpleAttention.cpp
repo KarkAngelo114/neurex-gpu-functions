@@ -297,6 +297,8 @@ Napi::Value CoreSimpleAttentionBackward_GPU(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
     Float32Array incomingDelta = info[0].As<Napi::Float32Array>();
+    Float32Array weightGrads = info[6].As<Napi::Float32Array>();
+    Float32Array biasGrads = info[7].As<Napi::Float32Array>();
     int embedDim = info[9].As<Napi::Number>().Int32Value();
     int seqLen = info[10].As<Napi::Number>().Int32Value();
     float dkRoot = info[11].As<Napi::Number>().FloatValue();
@@ -304,8 +306,10 @@ Napi::Value CoreSimpleAttentionBackward_GPU(const Napi::CallbackInfo& info) {
     String modelID = info[13].As<Napi::String>().Utf8Value();
     String layerID = info[14].As<Napi::String>().Utf8Value();
 
-    const int size = seqLen * embedDim;
-    const int S_size = seqLen * seqLen;
+    int size = seqLen * embedDim;
+    int S_size = seqLen * seqLen;
+
+    Float32Array dX = getOrCreateBuffer(env, modelID, layerID+"_simple_attention_final_delta", size);
 
     auto& gpu = GpuContext::instance();
     cl_command_queue queue = gpu.queue();
@@ -335,7 +339,7 @@ Napi::Value CoreSimpleAttentionBackward_GPU(const Napi::CallbackInfo& info) {
         return env.Null();
     }
 
-    // cached forward buffers
+    // cached forward buffers (do not overwrite them)
     cl_mem weights = gpu.getWeights(modelID, layerID);
     cl_mem layerInput = gpu.getInput(modelID, layerID);
     cl_mem Q = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_simple_attnetion_Q", static_cast<size_t>(size));
@@ -357,10 +361,7 @@ Napi::Value CoreSimpleAttentionBackward_GPU(const Napi::CallbackInfo& info) {
     cl_mem weightGradsBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_weight_grads", weightGrads.ElementLength());
     cl_mem biasGradsBuffer = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_bias_grads", biasGrads.ElementLength());
 
-    const size_t weightGradsBytes = sizeof(float) * weightGrads.ElementLength();
-    const size_t biasGradsBytes = sizeof(float) * biasGrads.ElementLength();
-
-    // upload the incoming gradient and the existing accumulators
+    // upload the incoming gradients
     clEnqueueWriteBuffer(queue, delta, CL_FALSE, 0, sizeof(float) * incomingDelta.ElementLength(), incomingDelta.Data(), 0, nullptr, nullptr);
 
     size_t seqByEmbedSize[2] = { static_cast<size_t>(seqLen), static_cast<size_t>(embedDim) };
@@ -476,14 +477,13 @@ Napi::Value CoreSimpleAttentionBackward_GPU(const Napi::CallbackInfo& info) {
     size_t embedByEmbedSize[2] = { static_cast<size_t>(embedDim), static_cast<size_t>(embedDim) };
     clEnqueueNDRangeKernel(queue, accumulateGradsKernel, 2, nullptr, embedByEmbedSize, nullptr, 0, nullptr, nullptr);
 
-    // read back the input gradient and the updated gradient accumulators
-    Float32Array dX = Float32Array::New(env, size);
+    // read back the input gradient 
     clEnqueueReadBuffer(queue, dXBuffer, CL_TRUE, 0, sizeof(float) * size, dX.Data(), 0, nullptr, nullptr);
 
     Object result = Object::New(env);
     result.Set("delta", dX);
-    result.Set("weightGrads", env.Undefined());
-    result.Set("biasGrads", env.Undefined());
+    result.Set("weightGrads", weightGrads);
+    result.Set("biasGrads", biasGrads);
     return result;
 }
 
