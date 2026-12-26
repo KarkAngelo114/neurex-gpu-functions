@@ -63,3 +63,29 @@ __kernel void batchedMatMul(
 
     output[batch * outputSize + j] = sum;
 }
+
+// Projects every timestep of a delta sequence through the weights in one launch.
+// deltas: [batchSize, outputSize], weights: [inputSize, outputSize], output: [batchSize, inputSize]
+__kernel void batchedDeltaMatMul(
+    floatBuffer_ptr deltas,
+    floatBuffer_ptr W_term,
+    mutableBuffer_ptr output,
+    const int batchSize,
+    const int inputSize,
+    const int outputSize
+) {
+    int batch = get_global_id(0);
+    int i = get_global_id(1);
+
+    if (batch >= batchSize || i >= inputSize) return;
+
+    float sum = 0.0f;
+    int weightOffset = i * outputSize;
+    int deltaOffset = batch * outputSize;
+
+    for (int j = 0; j < outputSize; ++j) {
+        sum += W_term[weightOffset + j] * deltas[deltaOffset + j];
+    }
+
+    output[batch * inputSize + i] = sum;
+}
