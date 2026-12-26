@@ -1,3 +1,6 @@
+typedef __global const float* floatBuffer_ptr;
+typedef __global float* mutableBuffer_ptr;
+
 __kernel void matmul(
     __global const float* input,
     __global const float* weights,
@@ -35,4 +38,28 @@ __kernel void delta_matmul(
         sum += weights[offset + j] * delta[j];
     }
     output[i] = sum;
+}
+
+__kernel void batchedMatMul(
+    floatBuffer_ptr X_term,
+    floatBuffer_ptr W_term,
+    floatBuffer_ptr B_term,
+    mutableBuffer_ptr output,
+    const int batchSize,
+    const int inputSize,
+    const int outputSize
+) {
+    int batch = get_global_id(0);
+    int j = get_global_id(1);
+
+    if (batch >= batchSize || j >= outputSize) return;
+
+    float sum = B_term[j];
+    int inputOffset = batch * inputSize;
+
+    for (int i = 0; i < inputSize; ++i) {
+        sum += X_term[inputOffset + i] * W_term[i * outputSize + j];
+    }
+
+    output[batch * outputSize + j] = sum;
 }

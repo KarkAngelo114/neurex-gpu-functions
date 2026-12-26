@@ -46,18 +46,20 @@ static void AccumulateGradient(float* layerInput, float* deltaZ, float* weightGr
     }
 }
 
-static void RunPositionDenseMatMul(cl_command_queue queue, cl_kernel matmul, cl_mem inputSequence, cl_mem inputStep, cl_mem weights, cl_mem biases, cl_mem zStep, int inputOffset, int featureSize, int units) {
-    clEnqueueCopyBuffer(queue, inputSequence, inputStep, sizeof(float) * inputOffset, 0, sizeof(float) * featureSize, 0, nullptr, nullptr);
+static void RunBatchedPositionDenseMatMul(cl_command_queue queue, cl_kernel batchedMatMul, cl_mem inputSequence, cl_mem weights, cl_mem biases, cl_mem zSequence, int seqLen, int featureSize, int units) {
+    clSetKernelArg(batchedMatMul, 0, sizeof(cl_mem), &inputSequence);
+    clSetKernelArg(batchedMatMul, 1, sizeof(cl_mem), &weights);
+    clSetKernelArg(batchedMatMul, 2, sizeof(cl_mem), &biases);
+    clSetKernelArg(batchedMatMul, 3, sizeof(cl_mem), &zSequence);
+    clSetKernelArg(batchedMatMul, 4, sizeof(int), &seqLen);
+    clSetKernelArg(batchedMatMul, 5, sizeof(int), &featureSize);
+    clSetKernelArg(batchedMatMul, 6, sizeof(int), &units);
 
-    clSetKernelArg(matmul, 0, sizeof(cl_mem), &inputStep);
-    clSetKernelArg(matmul, 1, sizeof(cl_mem), &weights);
-    clSetKernelArg(matmul, 2, sizeof(cl_mem), &biases);
-    clSetKernelArg(matmul, 3, sizeof(cl_mem), &zStep);
-    clSetKernelArg(matmul, 4, sizeof(int), &featureSize);
-    clSetKernelArg(matmul, 5, sizeof(int), &units);
-
-    size_t globalWorkSize = static_cast<size_t>(units);
-    clEnqueueNDRangeKernel(queue, matmul, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
+    size_t globalWorkSize[2] = {
+        static_cast<size_t>(seqLen),
+        static_cast<size_t>(units),
+    };
+    clEnqueueNDRangeKernel(queue, batchedMatMul, 2, nullptr, globalWorkSize, nullptr, 0, nullptr, nullptr);
 }
 
 static void ApplyPositionDenseActivation(cl_command_queue queue, cl_kernel activationKernel, const String& activationType, cl_mem zStep, cl_mem outputStep, int units) {
@@ -89,13 +91,6 @@ static void ApplyPositionDenseActivation(cl_command_queue queue, cl_kernel activ
 
     size_t globalWorkSize = static_cast<size_t>(units);
     clEnqueueNDRangeKernel(queue, activationKernel, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
-}
-
-static void CopyPositionDenseStepToSequence(cl_command_queue queue, cl_mem zStep, cl_mem outputStep, cl_mem zSequence, cl_mem outputSequence, int outputOffset, int units ) {
-    const size_t stepBytes = sizeof(float) * units;
-    const size_t sequenceOffset = sizeof(float) * outputOffset;
-    clEnqueueCopyBuffer(queue, zStep, zSequence, 0, sequenceOffset, stepBytes, 0, nullptr, nullptr);
-    clEnqueueCopyBuffer(queue, outputStep, outputSequence, 0, sequenceOffset, stepBytes, 0, nullptr, nullptr);
 }
 
 /** Copies one timestep of `length` floats from a sequence buffer at `offset` into a step buffer. */
@@ -189,7 +184,7 @@ Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
     auto& gpu = GpuContext::instance();
     cl_command_queue queue = gpu.queue();
     cl_kernel activationKernel = gpu.kernel(activation_type+"_op");
-    cl_kernel matmul = gpu.kernel("matmul");
+    cl_kernel batchedMatMul = gpu.kernel("batchedMatMul");
 
     size_t inputElementCount = input_array.ElementLength();
 
@@ -200,35 +195,37 @@ Napi::Value PositionDenseForward_GPU(const Napi::CallbackInfo& info) {
     // Returned buffers only hold the last timestep when returnSequence is false.
     int returnedOutputSize = returnSequence ? finalOutputSize : units;
 
-
     Float32Array z_values = getOrCreateBuffer(env, modelID, layerID+"_positional_dense_z_values", returnedOutputSize);
     Float32Array activated_output = getOrCreateBuffer(env, modelID, layerID+"_positional_dense_activated_output", returnedOutputSize);
 
     cl_mem input_vector = gpu.getOrCreate_Input(modelID, layerID, static_cast<size_t>(inputSize));
-    clEnqueueWriteBuffer(queue, input_vector, CL_FALSE, 0, sizeof(float) * inputSize, input_array.Data(), 0, nullptr, nullptr);
     cl_mem weights = gpu.getWeights(modelID, layerID);
     cl_mem biases = gpu.getBiases(modelID, layerID);
     cl_mem all_z_values = gpu.getOrCreate_Z(modelID, layerID, static_cast<size_t>(finalOutputSize));
     cl_mem all_activated_output = gpu.getOrCreate_ActivationOutput(modelID, layerID, static_cast<size_t>(finalOutputSize));
+    clEnqueueWriteBuffer(queue, input_vector, CL_FALSE, 0, sizeof(float) * inputSize, input_array.Data(), 0, nullptr, nullptr);
 
     // resuable buffers
     cl_mem z_t = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_Z_t", static_cast<size_t>(units));
     cl_mem o_t = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_o_t", static_cast<size_t>(units));
-    cl_mem input_t = gpu.getOrCreateOpenCLBuffer(modelID, layerID+"_input_t", static_cast<size_t>(featureSize));
 
-    #pragma omp parallel for
-    for (int t = 0; t < seqLen; t++) {
-        const int inputOffset = t * featureSize;
-        const int outputOffset = t * units;
+    // One batched matmul replaces the host timestep loop and produces all z values.
+    RunBatchedPositionDenseMatMul(queue, batchedMatMul, input_vector, weights, biases, all_z_values, seqLen, featureSize, units);
 
-        // run matmul to get `z_t`
-        RunPositionDenseMatMul(queue, matmul, input_vector, input_t, weights, biases, z_t, inputOffset, featureSize, units);
-
-        // run activation to get `o_t`
-        ApplyPositionDenseActivation(queue, activationKernel, activation_type, z_t, o_t, units);
-
-        // write `z_t` and `o_t` unto `all_z_values` and `all_activated_output`
-        CopyPositionDenseStepToSequence(queue, z_t, o_t, all_z_values, all_activated_output, outputOffset, units);
+    if (activation_type == "softmax") {
+        for (int t = 0; t < seqLen; t++) {
+            const int outputOffset = t * units;
+            CopyPositionDenseStep(queue, all_z_values, z_t, outputOffset, units);
+            ApplyPositionDenseActivation(queue, activationKernel, activation_type, z_t, o_t, units);
+            WritePositionDenseStep(queue, o_t, all_activated_output, outputOffset, units);
+        }
+    }
+    else {
+        clSetKernelArg(activationKernel, 0, sizeof(cl_mem), &all_z_values);
+        clSetKernelArg(activationKernel, 1, sizeof(cl_mem), &all_activated_output);
+        clSetKernelArg(activationKernel, 2, sizeof(int), &finalOutputSize);
+        size_t globalWorkSize = static_cast<size_t>(finalOutputSize);
+        clEnqueueNDRangeKernel(queue, activationKernel, 1, nullptr, &globalWorkSize, nullptr, 0, nullptr, nullptr);
     }
 
     // Internal GPU sequences always keep every timestep for backward. Read either all or just the last timestep.
@@ -342,7 +339,7 @@ Napi::Value PositionDenseBackward_GPU(const Napi::CallbackInfo& info) {
     cl_mem outputSequence = gpu.getActivationOutput(modelID, layerID);
     cl_mem weights = gpu.getWeights(modelID, layerID);
 
-    // reusable per-timestep buffers. `_Z_t`, `_o_t` and `_input_t` are the same buffers the forward pass uses.
+    // reusable per-timestep buffers for backward projection and gradient accumulation
     cl_mem zStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_Z_t", static_cast<size_t>(units));
     cl_mem oStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_o_t", static_cast<size_t>(units));
     cl_mem inputStep = gpu.getOrCreateOpenCLBuffer(modelID, layerID + "_input_t", static_cast<size_t>(featureSize));

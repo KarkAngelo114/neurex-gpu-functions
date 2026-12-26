@@ -24,6 +24,7 @@ struct EnumeratedDevice {
 static std::vector<kernelDef> kernel_Definitions = {
     {"dense.cl", "matmul"},
     {"dense.cl", "delta_matmul"},
+    {"dense.cl", "batchedMatMul"},
     {"convolve.cl", "convolve"},
     {"delta_convolve.cl", "delta_convolve"},
     {"maxpool.cl","maxpool"},
