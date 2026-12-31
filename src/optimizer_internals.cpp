@@ -1,3 +1,10 @@
+//
+// These are the optimizers. For every GPU branches (or C++ function branch that fetches and updates data to VRAMs 
+// when training on GPU), no need to return weights and biases back to host C++ and JS as well as reading weights and biases
+// from VRAM to host C++ using `clEnqueueReadBuffer` or other function for reading buffer back to host memory.
+
+
+
 #include <napi.h>
 #include <CL/cl.h>
 #include "gpu/gpu_context.h"
@@ -66,23 +73,13 @@ Napi::Value SGD_GPU(const Napi::CallbackInfo& info) {
         clSetKernelArg(bias_update_kernel, 5, sizeof(int), &biasSizeInt);
         clSetKernelArg(bias_update_kernel, 6, sizeof(int), &batchSize);
         clEnqueueNDRangeKernel(queue, bias_update_kernel, 1, 0, &biasSize, nullptr, 0, nullptr, nullptr);
-
-        clEnqueueReadBuffer(queue, biases, CL_FALSE, 0, sizeof(float)* biasSize, biases_array.Data(), 0, nullptr, nullptr);
     }
-
-    clEnqueueReadBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* weightSize, weights_array.Data(), 0, nullptr, nullptr);
-
-    Napi::Object output = Napi::Object::New(env);
-    output.Set("weights", weights_array);
-    output.Set("weightVelocity", weight_velocity);
-    output.Set("biases",biases_array);
-    output.Set("biasVelocity",biases_velocity);
 
     // reset grads back to zeroes
     gpu.resetOpenCLBuffer(modelID, layerID+"_weight_grads");
     if (useBias) gpu.resetOpenCLBuffer(modelID, layerID+"_bias_grads");
 
-    return output;
+    return env.Undefined();
 }
 
 Napi::Value SGD_CPU(const Napi::CallbackInfo& info) {
@@ -207,25 +204,13 @@ Napi::Value Adam_GPU(const Napi::CallbackInfo& info) {
         clSetKernelArg(bias_update_kernel, 9, sizeof(int), &biasSizeInt);
         clSetKernelArg(bias_update_kernel, 10, sizeof(int), &batchSize);
         clEnqueueNDRangeKernel(queue, bias_update_kernel, 1, 0, &biasSize, nullptr, 0, nullptr, nullptr);
-
-        clEnqueueReadBuffer(queue, biases, CL_FALSE, 0, sizeof(float)* biasSize, biases_array.Data(), 0, nullptr, nullptr );
     }
-
-    clEnqueueReadBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* weightSize, weights_array.Data(), 0, nullptr, nullptr );
-
-    Napi::Object output = Napi::Object::New(env);
-    output.Set("weights", weights_array);
-    output.Set("biases", biases_array);
-    output.Set("m_weights", m_weights);
-    output.Set("m_biases", m_biases);
-    output.Set("v_weights", v_weights);
-    output.Set("v_biases", v_biases);
 
     // reset grads back to zeroes
     gpu.resetOpenCLBuffer(modelID, layerID+"_weight_grads");
     if (useBias) gpu.resetOpenCLBuffer(modelID, layerID+"_bias_grads");
 
-    return output;
+    return env.Undefined();
 }
 
 Napi::Value Adam_CPU(const Napi::CallbackInfo& info) {
@@ -363,23 +348,13 @@ Napi::Value RMSProp_GPU(const Napi::CallbackInfo& info) {
         clSetKernelArg(bias_update_kernel, 6, sizeof(int), &biasSizeInt);
         clSetKernelArg(bias_update_kernel, 7, sizeof(int), &batchSize);
         clEnqueueNDRangeKernel(queue, bias_update_kernel, 1, 0, &biasSize, nullptr, 0, nullptr, nullptr);
-
-        clEnqueueReadBuffer(queue, biases, CL_FALSE, 0, sizeof(float)* biasSize, biases_array.Data(), 0, nullptr, nullptr);
     }
-    
-    clEnqueueReadBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* weightSize, weights_array.Data(), 0, nullptr, nullptr);
-
-    Napi::Object output = Napi::Object::New(env);
-    output.Set("weights", weights_array);
-    output.Set("biases", biases_array);
-    output.Set("sqAvg_weights", sqAvg_weights);
-    output.Set("sqAvg_biases", sqAvg_biases);
 
     // reset grads back to zeroes
     gpu.resetOpenCLBuffer(modelID, layerID+"_weight_grads");
     if (useBias) gpu.resetOpenCLBuffer(modelID, layerID+"_bias_grads");
     
-    return output;
+    return env.Undefined();
 }
 
 Napi::Value RMSProp_CPU(const Napi::CallbackInfo& info) {

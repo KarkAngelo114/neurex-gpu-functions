@@ -188,9 +188,60 @@ Napi::Value shutdownGPU(const Napi::CallbackInfo& info) {
     
 }
 
+Napi::Value GetWeightsBuffer(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    std::string Global_ID = info[0].As<Napi::String>().Utf8Value();
+    std::string Local_ID = info[1].As<Napi::String>().Utf8Value();
+
+    /**
+     * When training on CPU, you don't store the weights on VRAM. It is stored via layer's metadata on JS side which is allocated to node's host memory
+     * So when this function is called even training on CPU, it will still pass through. But when training on GPU, it will copy the buffer from VRAM and overwrite the
+     * contents of the host-buffer with the trained parameters (see how optimizer works in optimizer_internals.cpp)
+     */
+    Napi::Float32Array host_buffer = info[2].As<Napi::Float32Array>();
+
+    if (getComputeBackendType() == "opencl") {
+        auto& opencl = GpuContext::instance();
+        cl_command_queue queue = opencl.queue();
+        cl_mem weights = opencl.getWeights(Global_ID, Local_ID);
+        clEnqueueReadBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* host_buffer.ElementLength(), host_buffer.Data(), 0, nullptr, nullptr);
+    }
+
+
+    return host_buffer;
+}
+
+Napi::Value GetBiasesBuffer(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    std::string Global_ID = info[0].As<Napi::String>().Utf8Value();
+    std::string Local_ID = info[1].As<Napi::String>().Utf8Value();
+
+    /**
+     * When training on CPU, you don't store the weights on VRAM. It is stored via layer's metadata on JS side which is allocated to node's host memory
+     * So when this function is called even training on CPU, it will still pass through. But when training on GPU, it will copy the buffer from VRAM and overwrite the
+     * contents of the host-buffer with the trained parameters (see how optimizer works in optimizer_internals.cpp)
+     */
+    Napi::Float32Array host_buffer = info[2].As<Napi::Float32Array>();
+
+    if (getComputeBackendType() == "opencl") {
+        auto& opencl = GpuContext::instance();
+        cl_command_queue queue = opencl.queue();
+        cl_mem biases = opencl.getBiases(Global_ID, Local_ID);
+        clEnqueueReadBuffer(queue, biases, CL_TRUE, 0, sizeof(float)* host_buffer.ElementLength(), host_buffer.Data(), 0, nullptr, nullptr);
+    }
+
+
+    return host_buffer;
+}
+
+
 void _globals(Napi::Env env, Napi::Object exports) {
     exports.Set("setComputeBackendType", Napi::Function::New(env, setComputeBackendType));
     exports.Set("UploadParams", Napi::Function::New(env, UploadParamsFromJS));
     exports.Set("ReleaseParams", Napi::Function::New(env, ReleaseParams));
     exports.Set("shutdown", Napi::Function::New(env, shutdownGPU));
+    exports.Set("getWeights", Napi::Function::New(env,GetWeightsBuffer));
+    exports.Set("getBiases", Napi::Function::New(env, GetBiasesBuffer));
 }
