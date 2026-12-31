@@ -180,6 +180,15 @@ class GpuContext {
          * @param length requested element count; the cached allocation grows as needed
          */
         cl_mem getOrCreateOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID, size_t length);
+
+        cl_mem getOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID) const {
+            return lookupCachedBuffer(OpenCLBuffer_, "OpenCLBuffer_", globalReferenceID, localReferenceID);
+        }
+
+        bool hasOpenCLBuffer(const std::string& globalReferenceID, const std::string& localReferenceID) const {
+            auto modelIt = OpenCLBuffer_.find(globalReferenceID);
+            return modelIt != OpenCLBuffer_.end() && modelIt->second.find(localReferenceID) != modelIt->second.end();
+        }
         
         /**
          * Resets the values in an OpenCL buffer back to zeroes.

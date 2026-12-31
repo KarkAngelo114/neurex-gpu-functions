@@ -239,6 +239,18 @@ Napi::Value GetBiasesBuffer(const Napi::CallbackInfo& info) {
 Napi::Value UpdateWeightsAndBiases(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
+    if (info.Length() < 5 ||
+        !info[0].IsTypedArray() ||
+        info[0].As<Napi::TypedArray>().TypedArrayType() != napi_float32_array ||
+        !info[1].IsTypedArray() ||
+        info[1].As<Napi::TypedArray>().TypedArrayType() != napi_float32_array ||
+        !info[2].IsString() ||
+        !info[3].IsString() ||
+        !info[4].IsBoolean()) {
+        Napi::TypeError::New(env, "Expected: weights (Float32Array), biases (Float32Array), modelID (string), layerID (string), useBias (boolean).").ThrowAsJavaScriptException();
+        return env.Undefined();
+    }
+
     Napi::Float32Array weights_array = info[0].As<Napi::Float32Array>();
     Napi::Float32Array biases_array = info[1].As<Napi::Float32Array>();
     std::string modelID = info[2].As<Napi::String>().Utf8Value();
@@ -246,20 +258,132 @@ Napi::Value UpdateWeightsAndBiases(const Napi::CallbackInfo& info) {
     bool useBias = info[4].As<Napi::Boolean>().Value();
 
     if (getComputeBackendType() == "opencl") {
-        auto& opencl = GpuContext::instance();
-        cl_command_queue queue = opencl.queue();
-        
-        // update the weights and biases
-        cl_mem weights = opencl.getWeights(modelID, layerID);
-        
-        if (useBias) {
-            cl_mem biases  = opencl.getBiases(modelID, layerID);
-            clEnqueueWriteBuffer(queue, biases, CL_FALSE, 0, sizeof(float)* biases_array.ElementLength(), biases_array.Data(), 0, nullptr, nullptr);
+        try {
+            auto& opencl = GpuContext::instance();
+            cl_command_queue queue = opencl.queue();
+
+            auto writeBuffer = [queue, &layerID](cl_mem buffer, Napi::Float32Array values, const std::string& parameterName) {
+                size_t bufferBytes = 0;
+                cl_int err = clGetMemObjectInfo(buffer, CL_MEM_SIZE, sizeof(bufferBytes), &bufferBytes, nullptr);
+                if (err != CL_SUCCESS) {
+                    throw std::runtime_error("Failed to inspect GPU " + parameterName + " buffer for layerID='" + layerID + "'.");
+                }
+
+                const size_t dataBytes = sizeof(float) * values.ElementLength();
+                if (bufferBytes != dataBytes) {
+                    throw std::invalid_argument("GPU " + parameterName + " size mismatch for layerID='" + layerID + "'.");
+                }
+
+                err = clEnqueueWriteBuffer(queue, buffer, CL_TRUE, 0, dataBytes, values.Data(), 0, nullptr, nullptr);
+                if (err != CL_SUCCESS) {
+                    throw std::runtime_error("Failed to update GPU " + parameterName + " for layerID='" + layerID + "'.");
+                }
+            };
+
+            writeBuffer(opencl.getWeights(modelID, layerID), weights_array, "weights");
+            if (useBias) {
+                writeBuffer(opencl.getBiases(modelID, layerID), biases_array, "biases");
+            }
+        } catch (const std::exception& error) {
+            Napi::Error::New(env, error.what()).ThrowAsJavaScriptException();
+            return env.Undefined();
         }
+    }
 
-        clEnqueueWriteBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* weights_array.ElementLength(), weights_array.Data(), 0, nullptr, nullptr);
+    return env.Undefined();
+}
 
-    } 
+Napi::Value ReadWeightAndBiasGradients(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    if (info.Length() < 5 ||
+        !info[0].IsTypedArray() ||
+        info[0].As<Napi::TypedArray>().TypedArrayType() != napi_float32_array ||
+        !info[1].IsTypedArray() ||
+        info[1].As<Napi::TypedArray>().TypedArrayType() != napi_float32_array ||
+        !info[2].IsString() ||
+        !info[3].IsString() ||
+        !info[4].IsBoolean()) {
+        Napi::TypeError::New(env, "Expected: weightGrads (Float32Array), biasGrads (Float32Array), modelID (string), layerID (string), useBias (boolean).").ThrowAsJavaScriptException();
+        return env.Undefined();
+    }
+
+    Napi::Float32Array weightGrads = info[0].As<Napi::Float32Array>();
+    Napi::Float32Array biasGrads = info[1].As<Napi::Float32Array>();
+    std::string modelID = info[2].As<Napi::String>().Utf8Value();
+    std::string layerID = info[3].As<Napi::String>().Utf8Value();
+    bool useBias = info[4].As<Napi::Boolean>().Value();
+
+    if (getComputeBackendType() == "opencl") {
+        try {
+            auto& opencl = GpuContext::instance();
+            cl_command_queue queue = opencl.queue();
+
+            auto readBuffer = [queue, &layerID](cl_mem buffer, Napi::Float32Array destination, const std::string& parameterName) {
+                size_t bufferBytes = 0;
+                cl_int err = clGetMemObjectInfo(buffer, CL_MEM_SIZE, sizeof(bufferBytes), &bufferBytes, nullptr);
+                if (err != CL_SUCCESS) {
+                    throw std::runtime_error("Failed to inspect GPU " + parameterName + " gradient buffer for layerID='" + layerID + "'.");
+                }
+
+                const size_t dataBytes = sizeof(float) * destination.ElementLength();
+                if (bufferBytes != dataBytes) {
+                    throw std::invalid_argument("GPU " + parameterName + " gradient size mismatch for layerID='" + layerID + "'.");
+                }
+
+                err = clEnqueueReadBuffer(queue, buffer, CL_TRUE, 0, dataBytes, destination.Data(), 0, nullptr, nullptr);
+                if (err != CL_SUCCESS) {
+                    throw std::runtime_error("Failed to read GPU " + parameterName + " gradients for layerID='" + layerID + "'.");
+                }
+            };
+
+            readBuffer(opencl.getOpenCLBuffer(modelID, layerID + "_weight_grads"), weightGrads, "weight");
+            if (useBias) {
+                readBuffer(opencl.getOpenCLBuffer(modelID, layerID + "_bias_grads"), biasGrads, "bias");
+            }
+        } catch (const std::exception& error) {
+            Napi::Error::New(env, error.what()).ThrowAsJavaScriptException();
+            return env.Undefined();
+        }
+    }
+
+    Napi::Object result = Napi::Object::New(env);
+    result.Set("weightGrads", weightGrads);
+    result.Set("biasGrads", biasGrads);
+    return result;
+}
+
+Napi::Value ResetGradients(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    if (info.Length() < 3 || !info[0].IsString() || !info[1].IsString() || !info[2].IsBoolean()) {
+        Napi::TypeError::New(env, "Expected: modelID (string), layerID (string), useBias (boolean).").ThrowAsJavaScriptException();
+        return env.Undefined();
+    }
+
+    if (getComputeBackendType() == "opencl") {
+        std::string modelID = info[0].As<Napi::String>().Utf8Value();
+        std::string layerID = info[1].As<Napi::String>().Utf8Value();
+        bool useBias = info[2].As<Napi::Boolean>().Value();
+
+        try {
+            auto& opencl = GpuContext::instance();
+            const std::string weightGradsID = layerID + "_weight_grads";
+            if (opencl.hasOpenCLBuffer(modelID, weightGradsID)) {
+                opencl.resetOpenCLBuffer(modelID, weightGradsID);
+            }
+
+            if (useBias) {
+                const std::string biasGradsID = layerID + "_bias_grads";
+                if (opencl.hasOpenCLBuffer(modelID, biasGradsID)) {
+                    opencl.resetOpenCLBuffer(modelID, biasGradsID);
+                }
+            }
+        } catch (const std::exception& error) {
+            Napi::Error::New(env, error.what()).ThrowAsJavaScriptException();
+            return env.Undefined();
+        }
+    }
 
     return env.Undefined();
 }
@@ -273,4 +397,6 @@ void _globals(Napi::Env env, Napi::Object exports) {
     exports.Set("getWeights", Napi::Function::New(env,GetWeightsBuffer));
     exports.Set("getBiases", Napi::Function::New(env, GetBiasesBuffer));
     exports.Set("UpdateWeightsAndBiases", Napi::Function::New(env, UpdateWeightsAndBiases));
+    exports.Set("ReadWeightAndBiasGradients", Napi::Function::New(env, ReadWeightAndBiasGradients));
+    exports.Set("ResetGradients", Napi::Function::New(env, ResetGradients));
 }
