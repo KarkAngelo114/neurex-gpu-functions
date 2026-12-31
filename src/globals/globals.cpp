@@ -236,6 +236,34 @@ Napi::Value GetBiasesBuffer(const Napi::CallbackInfo& info) {
     return host_buffer;
 }
 
+Napi::Value UpdateWeightsAndBiases(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    Napi::Float32Array weights_array = info[0].As<Napi::Float32Array>();
+    Napi::Float32Array biases_array = info[1].As<Napi::Float32Array>();
+    std::string modelID = info[2].As<Napi::String>().Utf8Value();
+    std::string layerID = info[3].As<Napi::String>().Utf8Value();
+    bool useBias = info[4].As<Napi::Boolean>().Value();
+
+    if (getComputeBackendType() == "opencl") {
+        auto& opencl = GpuContext::instance();
+        cl_command_queue queue = opencl.queue();
+        
+        // update the weights and biases
+        cl_mem weights = opencl.getWeights(modelID, layerID);
+        
+        if (useBias) {
+            cl_mem biases  = opencl.getBiases(modelID, layerID);
+            clEnqueueWriteBuffer(queue, biases, CL_FALSE, 0, sizeof(float)* biases_array.ElementLength(), biases_array.Data(), 0, nullptr, nullptr);
+        }
+
+        clEnqueueWriteBuffer(queue, weights, CL_TRUE, 0, sizeof(float)* weights_array.ElementLength(), weights_array.Data(), 0, nullptr, nullptr);
+
+    } 
+
+    return env.Undefined();
+}
+
 
 void _globals(Napi::Env env, Napi::Object exports) {
     exports.Set("setComputeBackendType", Napi::Function::New(env, setComputeBackendType));
@@ -244,4 +272,5 @@ void _globals(Napi::Env env, Napi::Object exports) {
     exports.Set("shutdown", Napi::Function::New(env, shutdownGPU));
     exports.Set("getWeights", Napi::Function::New(env,GetWeightsBuffer));
     exports.Set("getBiases", Napi::Function::New(env, GetBiasesBuffer));
+    exports.Set("UpdateWeightsAndBiases", Napi::Function::New(env, UpdateWeightsAndBiases));
 }
